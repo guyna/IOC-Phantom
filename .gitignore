@@ -1,17 +1,40 @@
+# --- Secrets: API keys must never be committed ---
+# any JSON can hold keys (config.json, keys.json, a pCloud download...) - only the empty template is allowed
+*.json
+!config.example.json
+*.key
+.env
+.env.*
+
+# --- Client data: indicators, results and reports ---
+*.log
+cache.db
+cache.db-wal
+cache.db-shm
+*.db
+reports/
+
+# --- Build output ---
+build/
+dist/
+*.exe
+*.rar
+*.zip
+
+# --- Python ---
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
-build/
-dist/
 *.egg-info/
 .eggs/
-*.exe
-*.zip
-cache.db
-*.log
-config.json
-reports/
+.venv/
+venv/
+
+# --- OS / editor ---
+Thumbs.db
+desktop.ini
+.DS_Store
 .vscode/
 .idea/

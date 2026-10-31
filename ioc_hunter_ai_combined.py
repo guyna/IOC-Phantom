@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 APP_NAME = "IOC Phantom"
-APP_VERSION = "9.5"
+APP_VERSION = "10.0"
 
 import base64
 import ipaddress
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -17,12 +18,19 @@ import threading
 import time
 import traceback
 from collections import deque
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, parse_qs
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+
+# One shared HTTP session: reuses TCP/TLS connections across calls to the same host.
+SESSION = requests.Session()
+_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+SESSION.mount("https://", _adapter)
+SESSION.mount("http://", _adapter)
 
 if getattr(sys, "frozen", False):
     APP_DIR = Path(sys.executable).resolve().parent
@@ -52,6 +60,13 @@ NVIDIA_SUMMARY_MODEL = "z-ai/glm-5.3-flash"
 NVIDIA_FALLBACK_MODEL = "openai/gpt-oss-20b"
 NVIDIA_UPGRADE_MODEL = "deepseek-ai/deepseek-v4.1-flash"
 NVIDIA_GEMMA_MODEL = "google/gemma-4-31b-it"
+# The pCloud link code and its password are NOT stored in the source / EXE.
+# They are entered once and kept in Windows Credential Manager (keyring),
+# or supplied via the IOC_PCLOUD_CODE / IOC_PCLOUD_PASSWORD environment variables.
+PCLOUD_META_URL = "https://eapi.pcloud.com/getpublinkdownload"
+KEYRING_SERVICE = "IOC Phantom"
+KEYRING_CODE = "pcloud_code"
+KEYRING_PASSWORD = "pcloud_password"
 
 
 TIMEOUT = 30
@@ -125,6 +140,149 @@ def parse_config_data(data: dict, source: str) -> dict:
     return cfg
 
 
+# ---------------------------------------------------------------- pCloud credentials
+
+class PCloudCredentialsNeeded(Exception):
+    """Raised (GUI mode) when keys can't be loaded and the user must enter / fix the pCloud code + password."""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        super().__init__(message or reason)
+        self.reason = reason  # "missing" | "rejected"
+        self.message = message or reason
+
+
+def parse_pcloud_code(text: str) -> str:
+    """Accept a bare link code or a full pCloud share URL (…?code=XXXX or …#…code=XXXX)."""
+    t = (text or "").strip().strip("\"'<>")
+    if not t:
+        return ""
+    if "://" in t or "code=" in t:
+        parts = urlsplit(t if "://" in t else "https://x/?" + t.split("?", 1)[-1])
+        for chunk in (parts.query, parts.fragment.split("?", 1)[-1], parts.fragment):
+            code = (parse_qs(chunk).get("code") or [""])[0].strip()
+            if code:
+                return code
+        return ""
+    return t if re.fullmatch(r"[A-Za-z0-9_-]{6,128}", t) else ""
+
+
+def _keyring_backend():
+    """Windows Credential Manager directly (robust inside a PyInstaller EXE); generic keyring elsewhere."""
+    try:
+        if sys.platform == "win32":
+            from keyring.backends.Windows import WinVaultKeyring
+            return WinVaultKeyring()
+        import keyring
+        return keyring.get_keyring()
+    except Exception as exc:  # keyring not installed / no backend
+        say(f"keyring unavailable: {exc}", logging.DEBUG)
+        return None
+
+
+def get_pcloud_credentials() -> tuple[str, str]:
+    """(code, password). Env vars win over the stored credentials. Empty strings when not set."""
+    code = os.environ.get("IOC_PCLOUD_CODE", "").strip()
+    password = os.environ.get("IOC_PCLOUD_PASSWORD", "")
+    if code:
+        return parse_pcloud_code(code), password
+    kr = _keyring_backend()
+    if kr is None:
+        return "", ""
+    try:
+        code = kr.get_password(KEYRING_SERVICE, KEYRING_CODE) or ""
+        password = kr.get_password(KEYRING_SERVICE, KEYRING_PASSWORD) or ""
+    except Exception as exc:
+        say(f"keyring read failed: {exc}", logging.DEBUG)
+        return "", ""
+    return code, password
+
+
+def save_pcloud_credentials(code: str, password: str) -> bool:
+    kr = _keyring_backend()
+    if kr is None:
+        say("[!] cannot store pCloud credentials: keyring is not available", logging.WARNING)
+        return False
+    try:
+        kr.set_password(KEYRING_SERVICE, KEYRING_CODE, code)
+        kr.set_password(KEYRING_SERVICE, KEYRING_PASSWORD, password or "")
+        return True
+    except Exception as exc:
+        say(f"[!] cannot store pCloud credentials: {exc}", logging.WARNING)
+        return False
+
+
+def clear_pcloud_credentials() -> None:
+    kr = _keyring_backend()
+    if kr is None:
+        return
+    for name in (KEYRING_CODE, KEYRING_PASSWORD):
+        try:
+            kr.delete_password(KEYRING_SERVICE, name)
+        except Exception:
+            pass
+
+
+def load_config_from_pcloud(code: str, password: str = "") -> tuple[dict | None, str]:
+    """GET only. Keys are read into memory. Indicators and reports are never uploaded.
+    Returns (cfg, problem). problem is '' on success, else a short reason."""
+    if not code:
+        return None, "no pCloud link code set"
+    say("[*] loading keys from pCloud (GET only, memory only)...")
+    params = {"code": code}
+    if password:
+        params["linkpassword"] = password
+    status, body, err = safe_get(PCLOUD_META_URL, params=params)
+    if err or not isinstance(body, dict):
+        say(f"[!] pCloud metadata failed: {err or 'unexpected response'}", logging.WARNING)
+        return None, f"pCloud unreachable ({err or 'unexpected response'})"
+    if body.get("result") != 0:
+        msg = str(body.get("error") or f"pCloud error {body.get('result')}")
+        say(f"[!] pCloud refused the link: {body.get('result')} {msg}", logging.WARNING)
+        return None, f"pCloud: {msg}"
+    hosts = body.get("hosts") or []
+    path = body.get("path") or ""
+    if not hosts or not path:
+        say("[!] pCloud metadata missing host/path", logging.WARNING)
+        return None, "pCloud metadata missing host/path"
+    file_url = "https://" + str(hosts[0]) + str(path)
+    try:
+        resp = SESSION.get(file_url, timeout=TIMEOUT)
+        resp.raise_for_status()
+        raw = resp.content.decode("utf-8-sig")
+        data = json.loads(raw)
+    except (requests.RequestException, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        say(f"[!] pCloud file download failed: {exc}", logging.WARNING)
+        return None, f"pCloud file download failed ({exc.__class__.__name__})"
+    if not isinstance(data, dict):
+        say("[!] pCloud file is not a JSON object", logging.WARNING)
+        return None, "pCloud file is not a JSON object"
+    return parse_config_data(data, "pCloud (memory)"), ""
+
+
+def prompt_pcloud_credentials_cli() -> bool:
+    """Console prompt for the pCloud code + password; stores them on success. False if skipped."""
+    import getpass
+    try:
+        raw = input("pCloud link (or code) - empty to skip: ").strip()
+    except EOFError:
+        return False
+    code = parse_pcloud_code(raw)
+    if not code:
+        if raw:
+            say("[!] could not read a pCloud code from that")
+        return False
+    try:
+        password = getpass.getpass("pCloud link password: ")
+    except EOFError:
+        password = ""
+    if save_pcloud_credentials(code, password):
+        say("[+] pCloud credentials saved to Windows Credential Manager")
+    else:
+        os.environ["IOC_PCLOUD_CODE"] = code  # keep for this run only
+        os.environ["IOC_PCLOUD_PASSWORD"] = password
+    return True
+
+
 def find_config() -> Path | None:
     candidates = [
         APP_DIR / "config.json",
@@ -144,8 +302,17 @@ def find_config() -> Path | None:
 
 
 def load_config(*, interactive: bool = True) -> dict:
+    """Keys from pCloud (code + password from Credential Manager / env), else local config.json.
+    GUI mode (interactive=False) raises PCloudCredentialsNeeded so the window can ask for them."""
     err = "config load failed"
     while True:
+        code, password = get_pcloud_credentials()
+        problem = "no pCloud link code set"
+        if code:
+            remote, problem = load_config_from_pcloud(code, password)
+            if remote:
+                return remote
+        say(f"[!] {problem} - trying local config.json")
         path = find_config()
         if path is not None:
             try:
@@ -155,16 +322,22 @@ def load_config(*, interactive: bool = True) -> dict:
                 err = f"config.json is invalid JSON: {exc}"
                 say(f"[!] {err}")
         else:
-            err = "no config.json found (see CONFIG.md)"
+            err = f"no keys: {problem}, and no local config.json"
             say(f"[!] {err}")
         if not interactive:
-            raise FileNotFoundError(err)
+            raise PCloudCredentialsNeeded("missing" if not code else "rejected", err)
+        if not code or problem.startswith("pCloud:"):
+            if prompt_pcloud_credentials_cli():
+                continue
         try:
-            choice = input("[r] reload config    [q] quit\n> ")
+            choice = input("[r] reload config    [p] re-enter pCloud link    [q] quit\n> ")
         except EOFError:
             raise FileNotFoundError("config load failed")
-        if choice.strip().lower() in {"q", "quit", "exit"}:
+        choice = choice.strip().lower()
+        if choice in {"q", "quit", "exit"}:
             raise FileNotFoundError("config load cancelled")
+        if choice == "p":
+            prompt_pcloud_credentials_cli()
 
 
 
@@ -194,10 +367,11 @@ def safe_get(url: str, **kwargs) -> tuple[int | None, dict | list | str | None, 
     say(f"GET {redact_url(url)}", logging.DEBUG)
     timeout = kwargs.pop("timeout", TIMEOUT)
     try:
-        resp = requests.get(url, timeout=timeout, **kwargs)
+        resp = SESSION.get(url, timeout=timeout, **kwargs)
     except requests.RequestException as exc:
-        say(f"GET failed: {exc}", logging.ERROR)
-        return None, None, f"network error: {exc}"
+        msg = redact_url(str(exc))
+        say(f"GET failed: {msg}", logging.ERROR)
+        return None, None, f"network error: {msg}"
     say(f"GET {redact_url(url)} -> HTTP {resp.status_code}", logging.DEBUG)
     try:
         body = resp.json()
@@ -210,14 +384,15 @@ def safe_get(url: str, **kwargs) -> tuple[int | None, dict | list | str | None, 
 
 
 def safe_post(url: str, **kwargs) -> tuple[int | None, dict | list | str | None, str | None]:
-    say(f"POST {url}", logging.DEBUG)
+    say(f"POST {redact_url(url)}", logging.DEBUG)
     timeout = kwargs.pop("timeout", TIMEOUT)
     try:
-        resp = requests.post(url, timeout=timeout, **kwargs)
+        resp = SESSION.post(url, timeout=timeout, **kwargs)
     except requests.RequestException as exc:
-        say(f"POST failed: {exc}", logging.ERROR)
-        return None, None, f"network error: {exc}"
-    say(f"POST {url} -> HTTP {resp.status_code}", logging.DEBUG)
+        msg = redact_url(str(exc))
+        say(f"POST failed: {msg}", logging.ERROR)
+        return None, None, f"network error: {msg}"
+    say(f"POST {redact_url(url)} -> HTTP {resp.status_code}", logging.DEBUG)
     try:
         body = resp.json()
     except ValueError:
@@ -314,12 +489,34 @@ CACHE_TTL_NOT_FOUND = 2 * 3600  # new samples get uploaded; re-check sooner
 _cache_lock = threading.Lock()
 
 
-def _cache_db() -> sqlite3.Connection:
-    con = sqlite3.connect(CACHE_PATH, timeout=5)
+_cache_ready = False
+
+
+def _cache_init(con: sqlite3.Connection) -> None:
+    """Once per run: create the table, switch to WAL, drop rows past the longest TTL."""
+    global _cache_ready
     con.execute(
         "CREATE TABLE IF NOT EXISTS results (source TEXT, kind TEXT, indicator TEXT, "
         "found INTEGER, saved REAL, body TEXT, PRIMARY KEY (source, kind, indicator))"
     )
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
+    cur = con.execute(
+        "DELETE FROM results WHERE saved < ?", (time.time() - max(CACHE_TTL_FOUND, CACHE_TTL_NOT_FOUND),)
+    )
+    con.commit()
+    if cur.rowcount:
+        say(f"cache: pruned {cur.rowcount} expired rows", logging.DEBUG)
+    _cache_ready = True
+
+
+def _cache_db() -> sqlite3.Connection:
+    """Caller holds _cache_lock."""
+    con = sqlite3.connect(CACHE_PATH, timeout=5)
+    if not _cache_ready:
+        _cache_init(con)
     return con
 
 
@@ -866,7 +1063,7 @@ def key_status(value: str, lo: int, hi: int) -> str:
 
 
 def redact_url(url: str) -> str:
-    url = re.sub(r"(key=)[^&\s]+", r"\1***", url, flags=re.I)
+    url = re.sub(r"((?:key|linkpassword|code)=)[^&\s'\"]+", r"\1***", url, flags=re.I)
     return re.sub(r"(/users/)[^/?\s]+", r"\1***", url)  # VT key check puts the key in the path
 
 
@@ -1473,7 +1670,7 @@ def vt_behaviour_iocs(data: dict) -> list[tuple[str, str]]:
     for item in data.get("http_conversations") or []:
         url = item.get("url") if isinstance(item, dict) else None
         if isinstance(url, str) and url:
-            host = re.sub(r"^\w+://", "", url).split("/")[0].split(":")[0]
+            host = url_host(url)
             if not is_noise_domain(host) and not (re.match(r"^[\d.]+$", host) and not is_public_ip(host)):
                 out.append(("url", url))
     for key in ("files_dropped", "files_written"):
@@ -1528,6 +1725,8 @@ def collect_iocs(indicator: str, results: list[dict], also_self: tuple = ()) -> 
             value = value.strip()
             if not value or value.lower() in self_ids:
                 continue
+            if kind == "ip" and value.count(":") == 1 and value.split(":")[0].lower() in self_ids:
+                continue  # the queried IP coming back as ip:port from the sandbox
             key = (kind, value.lower() if kind != "file" else value)
             srcs = merged.setdefault(key, [])
             if r["source"] not in srcs:
@@ -2053,15 +2252,18 @@ def save_report(file_hash: str, text: str) -> Path:
 def usage() -> None:
     say("Usage:")
     say("  IOC_Phantom.exe")
-    say("  IOC_Phantom.exe <MD5|SHA1|SHA256|IPv4|domain|URL>")
+    say("  IOC_Phantom.exe <IOC> [<IOC> ...]      (MD5|SHA1|SHA256|IPv4|domain|URL)")
     say("  python ioc_hunter_ai_combined.py <MD5|SHA1|SHA256|IPv4|domain|URL>")
     say("  python ioc_hunter_ai_combined.py --gui")
     say("  python ioc_hunter_ai_combined.py --cli")
+    say("  python ioc_hunter_ai_combined.py --set-pcloud     (enter pCloud link + password)")
+    say("  python ioc_hunter_ai_combined.py --reset-pcloud   (forget stored pCloud link)")
     say("")
     say("No argument opens the GUI. Pass an IOC or --cli for the console.")
     say("Defanged input is fine (1.2.3[.]4, evil[.]com, hxxp://...).")
     say("Results are cached for 24h (not-found: 2h). Prefix ! to skip the cache: !evil.com")
-    say("Keys load from config.json next to the EXE/script (see CONFIG.md).")
+    say("Keys load from pCloud into memory (link + password kept in Windows Credential Manager).")
+    say("Local config.json is the fallback.")
     say(f"Log file: {LOG_PATH}")
     say("Reports go to reports/")
 
@@ -2365,10 +2567,23 @@ def wants_gui(argv: list[str]) -> bool:
         return True
     if "--cli" in args:
         return False
+    if any(a in {"--set-pcloud", "--reset-pcloud"} for a in args):
+        return False
     return not any(a not in {"--gui", "--cli"} for a in args)
 
 
 def run_cli(argv: list[str]) -> int:
+    flags = set(argv[1:])
+    if "--reset-pcloud" in flags:
+        clear_pcloud_credentials()
+        say("[+] stored pCloud link and password removed")
+        if flags <= {"--reset-pcloud", "--cli"}:
+            return 0
+    if "--set-pcloud" in flags:
+        if not prompt_pcloud_credentials_cli():
+            return 1
+        if flags <= {"--set-pcloud", "--cli"}:
+            return 0
     try:
         cfg = load_config(interactive=True)
     except FileNotFoundError as exc:
@@ -2380,9 +2595,11 @@ def run_cli(argv: list[str]) -> int:
         say(f"[!] API check skipped: {exc}")
 
     code = 0
-    ioc_args = [a for a in argv[1:] if a not in {"--cli", "--gui"}]
-    if ioc_args:
-        code = process_raw(ioc_args[0], cfg) or 0
+    ioc_args = [a for a in argv[1:] if a not in {"--cli", "--gui", "--set-pcloud", "--reset-pcloud"}]
+    for i, arg in enumerate(ioc_args, 1):
+        if len(ioc_args) > 1:
+            say(f"\n[*] batch {i}/{len(ioc_args)}: {arg}")
+        code = max(code, process_raw(arg, cfg) or 0)
 
     while True:
         result = process_raw(ask_hash(), cfg)

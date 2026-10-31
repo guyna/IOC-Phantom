@@ -67,6 +67,24 @@ Run the tool. The log (`ioc_hunter_ai_combined.log`, next to the EXE) shows `key
 - `FAIL (empty)` means no key is set. That source is skipped.
 - `FAIL (bad length)` means the key looks wrong. It may have been copied with a missing character or an extra space.
 
+## Optional: load keys from a password-protected pCloud link
+
+Instead of a local `config.json`, you can keep the same JSON file in pCloud and share it with a password-protected public link.
+
+1. Upload your filled-in JSON to pCloud, create a share link, and set a link password.
+2. Run IOC Phantom. If no `config.json` is found, a window asks for the **share link** (or just its code) and the **link password**.
+3. Both are saved in **Windows Credential Manager** (requires the `keyring` package, installed by `build.bat` / `requirements.txt`). Next runs load the keys automatically, into memory only.
+
+Change or remove them later:
+
+- GUI: the **Keys** button.
+- CLI: `IOC_Phantom.exe --set-pcloud` or `IOC_Phantom.exe --reset-pcloud`.
+- For scripts: the `IOC_PCLOUD_CODE` / `IOC_PCLOUD_PASSWORD` environment variables override the stored values.
+
+When a pCloud link is stored, it is tried first. If pCloud is unreachable or refuses the password, the tool falls back to `config.json`.
+
+Renaming the file in pCloud doesn't break the link. Deleting and re-uploading it may create a new link, so enter the new one with **Keys**.
+
 ## Free-tier limits
 
 - **VirusTotal Public API:** 4 requests per minute, 500 per day, **not for commercial use** under the ToS. For work use, get a premium key or check with your organization.
