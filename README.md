@@ -13,7 +13,7 @@ No file upload. No sample execution. Direction, not a verdict.
 ## Setup on Windows
 1. Install Python 3.11+ and tick Add to PATH.
 2. Put this folder somewhere convenient.
-3. Copy `config.example.json` to `config.json` and fill API keys (or rely on pCloud).
+3. Copy `config.example.json` to `config.json` and fill in your own API keys. See [CONFIG.md](CONFIG.md) for where to get each key.
 4. Build:
 
 ```bat
