@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+*.exe
+*.zip
+cache.db
+*.log
+config.json
+reports/
+.vscode/
+.idea/
