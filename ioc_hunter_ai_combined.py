@@ -304,6 +304,11 @@ def find_config() -> Path | None:
     return None
 
 
+def has_any_key(cfg: dict) -> bool:
+    """True when at least one API key is set (an empty config.example copy has none)."""
+    return any((cfg.get(key) or "").strip() for key, _label, _lo, _hi in KEY_RULES)
+
+
 def load_config(*, interactive: bool = True) -> dict:
     """Keys from pCloud (code + password from Credential Manager / env), else local config.json.
     GUI mode (interactive=False) raises PCloudCredentialsNeeded so the window can ask for them."""
@@ -320,7 +325,11 @@ def load_config(*, interactive: bool = True) -> dict:
         if path is not None:
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
-                return parse_config_data(data, str(path))
+                cfg = parse_config_data(data, str(path))
+                if has_any_key(cfg):
+                    return cfg
+                err = f"{path} has no API keys filled in (empty template?)"
+                say(f"[!] {err}")
             except json.JSONDecodeError as exc:
                 err = f"config.json is invalid JSON: {exc}"
                 say(f"[!] {err}")
@@ -366,6 +375,30 @@ def ts_to_str(value) -> str:
     return str(value)
 
 
+def api_error_text(body) -> str:
+    """Short error message from an API error body ({"error": ...}, {"message": ...}, ...), redacted."""
+    msg = ""
+    if isinstance(body, dict):
+        for k in ("error", "message", "detail", "errors", "description"):
+            v = body.get(k)
+            if isinstance(v, dict):
+                v = v.get("message") or v.get("detail") or ""
+            if isinstance(v, list):
+                v = "; ".join(str(x.get("message", x) if isinstance(x, dict) else x) for x in v[:3])
+            if v and not isinstance(v, bool):
+                msg = str(v)
+                break
+    elif isinstance(body, str):
+        msg = re.sub(r"<[^>]+>", " ", body)
+    msg = " ".join(redact_url(msg).split())
+    return msg[:117] + "..." if len(msg) > 120 else msg
+
+
+def _http_err(status: int, body) -> str:
+    msg = api_error_text(body)
+    return f"HTTP {status}: {msg}" if msg else f"HTTP {status}"
+
+
 def safe_get(url: str, **kwargs) -> tuple[int | None, dict | list | str | None, str | None]:
     say(f"GET {redact_url(url)}", logging.DEBUG)
     timeout = kwargs.pop("timeout", TIMEOUT)
@@ -382,7 +415,7 @@ def safe_get(url: str, **kwargs) -> tuple[int | None, dict | list | str | None, 
         body = resp.text[:500]
         say(f"non-JSON body: {body}", logging.DEBUG)
     if resp.status_code >= 400:
-        return resp.status_code, body, f"HTTP {resp.status_code}"
+        return resp.status_code, body, _http_err(resp.status_code, body)
     return resp.status_code, body, None
 
 
@@ -402,7 +435,7 @@ def safe_post(url: str, **kwargs) -> tuple[int | None, dict | list | str | None,
         body = resp.text[:500]
         say(f"non-JSON body: {body}", logging.DEBUG)
     if resp.status_code >= 400:
-        return resp.status_code, body, f"HTTP {resp.status_code}"
+        return resp.status_code, body, _http_err(resp.status_code, body)
     return resp.status_code, body, None
 
 
@@ -1301,7 +1334,7 @@ def query_urlscan(kind: str, value: str, api_key: str) -> dict:
     )
     if err:
         result["error"] = (
-            "URLScan API key rejected" if status in (401, 403)
+            f"URLScan API key rejected ({api_error_text(body) or 'HTTP ' + str(status)})" if status in (401, 403)
             else "URLScan quota exceeded" if status == 429
             else "URLScan rejected the query" if status == 400
             else err
@@ -1371,7 +1404,7 @@ def query_pulsedive(value: str, api_key: str) -> dict:
         return result
     if err:
         result["error"] = (
-            "Pulsedive API key rejected" if status in (401, 403)
+            f"Pulsedive API key rejected ({api_error_text(body) or 'HTTP ' + str(status)})" if status in (401, 403)
             else "Pulsedive quota exceeded (free: 50/day)" if status == 429
             else err
         )
