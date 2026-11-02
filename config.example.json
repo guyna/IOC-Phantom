@@ -7,6 +7,9 @@
   "otx_api_key": "",
   "greynoise_api_key": "",
   "shodan_api_key": "",
+  "urlscan_api_key": "",
+  "pulsedive_api_key": "",
+  "ipinfo_api_key": "",
 
   "groq_api_key": "",
   "groq_model": "",

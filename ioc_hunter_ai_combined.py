@@ -132,6 +132,9 @@ def parse_config_data(data: dict, source: str) -> dict:
         "otx": (data.get("otx_api_key") or "").strip(),
         "greynoise": (data.get("greynoise_api_key") or "").strip(),
         "shodan": (data.get("shodan_api_key") or "").strip(),
+        "urlscan": (data.get("urlscan_api_key") or "").strip(),
+        "pulsedive": (data.get("pulsedive_api_key") or "").strip(),
+        "ipinfo": (data.get("ipinfo_api_key") or "").strip(),
         "path": source,
     }
     say(f"[+] keys loaded from: {source}")
@@ -1051,6 +1054,9 @@ KEY_RULES = (
     ("otx", "OTX", 64, 64),
     ("greynoise", "GreyNoise", 64, 64),
     ("shodan", "Shodan", 32, 32),
+    ("urlscan", "URLScan", 30, 40),
+    ("pulsedive", "Pulsedive", 20, 128),
+    ("ipinfo", "IPinfo", 10, 40),
 )
 
 
@@ -1260,6 +1266,177 @@ def query_shodan(ip: str, api_key: str) -> dict:
         f"country: {data.get('country_name') or 'unknown'}",
         f"last update: {data.get('last_update') or 'unknown'}",
         f"vulns: {', '.join(list((data.get('vulns') or {}) )[:8]) or 'none'}",
+    ]
+    return result
+
+
+# ---------------------------------------------------------------- URLScan / Pulsedive / IPinfo
+
+URLSCAN_SEARCH_URL = "https://urlscan.io/api/v1/search/"
+URLSCAN_SEARCH_SIZE = 20
+PULSEDIVE_URL = "https://pulsedive.com/api/indicator.php"
+IPINFO_LITE_URL = "https://api.ipinfo.io/lite/{ip}"
+PULSEDIVE_RISK_POINTS = {"critical": 90, "high": 75, "medium": 45, "low": 15}
+
+
+def _es_quote(value: str) -> str:
+    """Quote a value for urlscan's ElasticSearch query-string syntax."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def query_urlscan(kind: str, value: str, api_key: str) -> dict:
+    """SEARCH ONLY - looks up scans that already exist. Never submits a new scan,
+    so client URLs/domains are never published on urlscan.io."""
+    gui_q = f"page.domain:{value}" if kind == "domain" else f"page.url:{_es_quote(value)}"
+    result = base_result("URLScan", f"https://urlscan.io/search/#{quote(gui_q, safe=':')}")
+    if not api_key:
+        result["error"] = "no URLScan API key"
+        result["lines"].append(result["error"])
+        return result
+    q = f"page.domain:{_es_quote(value)}" if kind == "domain" else f"page.url:{_es_quote(value)}"
+    status, body, err = safe_get(
+        URLSCAN_SEARCH_URL,
+        headers={"API-Key": api_key, "Accept": "application/json"},
+        params={"q": q, "size": URLSCAN_SEARCH_SIZE},
+    )
+    if err:
+        result["error"] = (
+            "URLScan API key rejected" if status in (401, 403)
+            else "URLScan quota exceeded" if status == 429
+            else "URLScan rejected the query" if status == 400
+            else err
+        )
+        result["lines"].append(result["error"])
+        return result
+    data = body if isinstance(body, dict) else {}
+    hits = [h for h in (data.get("results") or []) if isinstance(h, dict)]
+    total = data.get("total")
+    total = int(total) if isinstance(total, int) else len(hits)
+    result["ok"] = True
+    if not hits:
+        result["lines"].append("no existing URLScan scans (search only - nothing was submitted)")
+        return result
+
+    malicious = 0
+    max_score = None
+    ips: list[str] = []
+    for h in hits:
+        verdicts = h.get("verdicts") or {}
+        if isinstance(verdicts, dict):
+            if verdicts.get("malicious") is True:
+                malicious += 1
+            score = verdicts.get("score")
+            if isinstance(score, (int, float)):
+                max_score = score if max_score is None else max(max_score, score)
+        ip = str((h.get("page") or {}).get("ip") or "")
+        if ip and is_public_ip(ip) and ip not in ips:
+            ips.append(ip)
+
+    last = hits[0]  # newest first
+    task = last.get("task") or {}
+    page = last.get("page") or {}
+    uuid = str(last.get("_id") or task.get("uuid") or "")
+    result["found"] = True
+    result["scans"] = total
+    result["malicious_scans"] = malicious
+    result["iocs"] = [("ip", ip) for ip in ips[:10]]
+    if malicious:
+        result["signals"] = [(70, f"URLScan: {malicious}/{len(hits)} recent scans flagged malicious")]
+    if uuid:
+        result["links"].insert(0, f"https://urlscan.io/result/{uuid}/")
+    result["lines"] = [
+        f"scans: {total}" + (f" (latest {len(hits)} checked)" if total > len(hits) else ""),
+        f"flagged malicious: {malicious}/{len(hits)}" + (f" (max score {int(max_score)})" if max_score is not None else ""),
+        f"last scan: {task.get('time') or 'unknown'}",
+        f"last page: {clip(page.get('url') or task.get('url') or '', 120)}",
+        f"title: {clip(page.get('title') or 'none', 100)}",
+        f"hosting: {page.get('ip') or 'unknown'} | {page.get('country') or '?'} | "
+        f"{page.get('asnname') or page.get('asn') or 'unknown'}",
+        f"HTTP status: {page.get('status') or 'unknown'} | server: {page.get('server') or 'unknown'}",
+    ]
+    return result
+
+
+def query_pulsedive(value: str, api_key: str) -> dict:
+    """Pulsedive covers IPs, domains and URLs (not file hashes)."""
+    result = base_result("Pulsedive", f"https://pulsedive.com/indicator/?ioc={quote(base64.b64encode(value.encode()).decode(), safe='')}")
+    if not api_key:
+        result["error"] = "no Pulsedive API key"
+        result["lines"].append(result["error"])
+        return result
+    status, body, err = safe_get(PULSEDIVE_URL, params={"indicator": value, "key": api_key})
+    if status == 404:
+        result["ok"] = True
+        result["lines"].append("not found on Pulsedive")
+        return result
+    if err:
+        result["error"] = (
+            "Pulsedive API key rejected" if status in (401, 403)
+            else "Pulsedive quota exceeded (free: 50/day)" if status == 429
+            else err
+        )
+        result["lines"].append(result["error"])
+        return result
+    data = body if isinstance(body, dict) else {}
+    if data.get("error"):
+        result["ok"] = True
+        result["lines"].append(f"Pulsedive: {clip(data.get('error'), 100)}")
+        return result
+    risk = str(data.get("risk") or "unknown").lower()
+    threats = [t for t in (data.get("threats") or []) if isinstance(t, dict)]
+    feeds = [f for f in (data.get("feeds") or []) if isinstance(f, dict)]
+    factors = [f for f in (data.get("riskfactors") or []) if isinstance(f, dict)]
+    result["ok"] = True
+    result["found"] = True
+    result["risk"] = risk
+    if isinstance(data.get("iid"), int):
+        result["links"] = [f"https://pulsedive.com/indicator/?iid={data['iid']}"]
+    threat_names = [str(t.get("name")) for t in threats if t.get("name")]
+    if threat_names:
+        result["family"] = threat_names[0]
+    pts = PULSEDIVE_RISK_POINTS.get(risk)
+    if pts and pts >= 30:
+        result["signals"] = [(pts, f"Pulsedive risk {risk}")]
+    result["lines"] = [
+        f"risk: {risk}" + (f" (recommended: {data.get('risk_recommended')})"
+                           if data.get("risk_recommended") and str(data.get("risk_recommended")).lower() != risk else ""),
+        f"threats: {', '.join(threat_names[:6]) or 'none'}",
+        "feeds: " + (", ".join(
+            f"{f.get('name')}" + (f" ({f.get('organization')})" if f.get("organization") else "") for f in feeds[:6]
+        ) or "none"),
+        "risk factors: " + (", ".join(str(f.get("description")) for f in factors[:6] if f.get("description")) or "none"),
+        f"last seen: {data.get('stamp_seen') or 'unknown'}",
+    ]
+    return result
+
+
+def query_ipinfo(ip: str, api_key: str) -> dict:
+    """IPinfo Lite (free, unlimited): ASN + country. Context only, never scored."""
+    result = base_result("IPinfo", f"https://ipinfo.io/{ip}")
+    if not api_key:
+        result["error"] = "no IPinfo token"
+        result["lines"].append(result["error"])
+        return result
+    status, body, err = safe_get(
+        IPINFO_LITE_URL.format(ip=ip),
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+    )
+    if err:
+        result["error"] = "IPinfo token rejected" if status in (401, 403) else err
+        result["lines"].append(result["error"])
+        return result
+    data = body if isinstance(body, dict) else {}
+    result["ok"] = True
+    if not data.get("asn") and not data.get("country"):
+        result["lines"].append("no IPinfo data (bogon / unannounced IP)")
+        return result
+    result["found"] = True
+    result["asn"] = str(data.get("asn") or "")
+    result["lines"] = [
+        f"asn: {data.get('asn') or 'unknown'} {data.get('as_name') or ''}".rstrip(),
+        f"as domain: {data.get('as_domain') or 'unknown'}",
+        f"country: {data.get('country') or 'unknown'} ({data.get('country_code') or '?'})",
+        f"continent: {data.get('continent') or 'unknown'}",
     ]
     return result
 
@@ -1833,6 +2010,9 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
     elif vt.get("sig_valid") and vt.get("signer"):
         notes.append(f"validly signed by {vt['signer']}")
 
+    if by.get("Pulsedive", {}).get("found") and by["Pulsedive"].get("risk") == "none":
+        notes.append("Pulsedive risk none")
+
     pulses = int(otx.get("pulses") or 0)
     if otx.get("found") and pulses:
         signals.append((60 if pulses >= 5 else 35, f"OTX {pulses} pulses"))
@@ -1872,6 +2052,7 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
         or tfox.get("family")
         or uhaus.get("family")
         or ", ".join(vt.get("families") or [])
+        or by.get("Pulsedive", {}).get("family")
         or ""
     )
     roles = vt.get("categories") or []
@@ -2311,6 +2492,8 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("Shodan", lambda: query_shodan(indicator, cfg.get("shodan") or "")),
             job("Hybrid Analysis", lambda: query_ha_ip(indicator, cfg.get("ha") or "")),
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "ip")),
+            job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
+            job("IPinfo", lambda: query_ipinfo(indicator, cfg.get("ipinfo") or "")),
         ]
         label = "IPv4"
     elif kind == "domain":
@@ -2320,6 +2503,8 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "domain")),
             job("OTX", lambda: query_otx("domain", "domain", indicator, cfg.get("otx") or "")),
             job("Hybrid Analysis", lambda: query_ha_terms("domain", indicator, cfg.get("ha") or "")),
+            job("URLScan", lambda: query_urlscan("domain", indicator, cfg.get("urlscan") or "")),
+            job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
         ]
         label = "Domain"
     elif kind == "url":
@@ -2329,6 +2514,8 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "url")),
             job("OTX", lambda: query_otx("url", "url", indicator, cfg.get("otx") or "")),
             job("Hybrid Analysis", lambda: query_ha_terms("url", indicator, cfg.get("ha") or "")),
+            job("URLScan", lambda: query_urlscan("url", indicator, cfg.get("urlscan") or "")),
+            job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
         ]
         label = "URL"
     else:
@@ -2481,6 +2668,10 @@ def _probe(name: str, key: str):
         return safe_get("https://otx.alienvault.com/api/v1/users/me", headers={"X-OTX-API-KEY": key}, timeout=t)
     if name == "Shodan":
         return safe_get("https://api.shodan.io/api-info", params={"key": key}, timeout=t)
+    if name == "URLScan":
+        return safe_get("https://urlscan.io/user/quotas/", headers={"API-Key": key}, timeout=t)
+    if name == "IPinfo":
+        return safe_get("https://api.ipinfo.io/lite/8.8.8.8", headers={"Authorization": f"Bearer {key}"}, timeout=t)
     if name == "Groq":
         return safe_get("https://api.groq.com/openai/v1/models", headers={"Authorization": f"Bearer {key}"}, timeout=t)
     raise ValueError(name)
@@ -2489,8 +2680,10 @@ def _probe(name: str, key: str):
 LIVE_CHECKS = (
     ("VirusTotal", "vt"), ("Hybrid Analysis", "ha"), ("abuse.ch", "bazaar"), ("AbuseIPDB", "abuseipdb"),
     ("GreyNoise", "greynoise"), ("OTX", "otx"), ("Shodan", "shodan"), ("Groq", "groq"),
+    ("URLScan", "urlscan"), ("IPinfo", "ipinfo"),
 )
-FORMAT_ONLY = (  # NVIDIA has no cheap authenticated endpoint - format check only
+FORMAT_ONLY = (  # no cheap authenticated endpoint (NVIDIA) or every call costs quota (Pulsedive, 50/day)
+    ("Pulsedive", "pulsedive", 20, 128),
     ("NVIDIA base", "nvidia", 20, 120), ("NVIDIA GLM", "nvidia_summary", 20, 120),
     ("NVIDIA upgrade", "nvidia_upgrade", 20, 120), ("NVIDIA Gemma", "nvidia_gemma", 20, 120),
 )

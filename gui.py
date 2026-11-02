@@ -105,6 +105,14 @@ def source_metric(result: dict) -> str:
         return "error"
     if state == "miss":
         return "not found"
+    source = str(result.get("source") or "")
+    if source == "URLScan":
+        mal = _int(result.get("malicious_scans")) or 0
+        return f"{mal} malicious" if mal else f"{_int(result.get('scans')) or 0} scans"
+    if source == "Pulsedive":
+        return str(result.get("risk") or "found")[:18]
+    if source == "IPinfo":
+        return str(result.get("asn") or "found")[:18]
     engines = _int(result.get("engines"))
     if engines:
         return f"{_int(result.get('malicious')) or 0}/{engines}"

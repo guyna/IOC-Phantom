@@ -29,6 +29,9 @@ All of these have a free tier. You don't need every key: a source with an empty 
 | `otx_api_key` | AlienVault OTX | IP, domain, URL | otx.alienvault.com → sign up → **Settings → OTX Key** |
 | `greynoise_api_key` | GreyNoise | IP | viz.greynoise.io → sign up → **Account → API key** |
 | `shodan_api_key` | Shodan | IP | account.shodan.io → **API Key** |
+| `urlscan_api_key` | URLScan.io | Domain, URL | urlscan.io → sign up → **Settings & API** → new API key. **Search only:** the tool looks up existing scans and never submits a new one, so your URLs are never published. |
+| `pulsedive_api_key` | Pulsedive | IP, domain, URL | pulsedive.com → register → **Account** → API key. Free tier is small (about 50 requests/day), so it isn't live-checked at startup. |
+| `ipinfo_api_key` | IPinfo Lite | IP (context: ASN, country) | ipinfo.io → sign up → **dashboard/lite** → token. Free and unlimited. Shown as context, never scored. |
 | `groq_api_key` | Groq (AI summary) | AI summary | console.groq.com → **API Keys → Create** |
 | `nvidia_api_key`, `nvidia_summary_api_key`, `nvidia_upgrade_api_key`, `nvidia_gemma_api_key` | NVIDIA NIM (AI summary) | AI summary | build.nvidia.com → sign in → **Get API Key**. You can use the same key in all four fields. |
 
@@ -47,6 +50,9 @@ All of these have a free tier. You don't need every key: a source with an empty 
   "otx_api_key": "",
   "greynoise_api_key": "",
   "shodan_api_key": "",
+  "urlscan_api_key": "",
+  "pulsedive_api_key": "",
+  "ipinfo_api_key": "",
   "groq_api_key": "your-groq-key",
   "groq_model": "",
   "nvidia_api_key": "",

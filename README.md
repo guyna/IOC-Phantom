@@ -7,6 +7,7 @@ Local SOC triage tool: paste a hash / IP / domain / URL, query free intel source
 - MalwareBazaar / abuse.ch (key)
 - Hybrid Analysis (key)
 - AbuseIPDB, GreyNoise, OTX, Shodan, ThreatFox, URLhaus (as configured)
+- URLScan.io (search existing scans only — never submits), Pulsedive, IPinfo Lite (ASN / country context)
 
 No file upload. No sample execution. Direction, not a verdict.
 
