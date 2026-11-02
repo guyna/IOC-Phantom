@@ -57,6 +57,11 @@ LIGHT = {
     "error": ("#f87171", "#fca5a5"),
 }
 
+NO_KEYS_MSG = (
+    "No API keys found. Either put a config.json next to the app (see CONFIG.md),\n"
+    "or enter a password-protected pCloud link that holds the same JSON."
+)
+
 # Sources whose row click copies a client-ready snippet
 COPYABLE = {"VirusTotal", "AbuseIPDB"}
 
@@ -191,10 +196,10 @@ class PCloudDialog(ctk.CTkToplevel):
         try:
             master.update_idletasks()
             x = master.winfo_rootx() + max(0, (master.winfo_width() - 520) // 2)
-            y = master.winfo_rooty() + max(0, (master.winfo_height() - 300) // 3)
-            self.geometry(f"520x300+{x}+{y}")
+            y = master.winfo_rooty() + max(0, (master.winfo_height() - 330) // 3)
+            self.geometry(f"520x330+{x}+{y}")
         except Exception:
-            self.geometry("520x300")
+            self.geometry("520x330")
         self.resizable(False, False)
         self.configure(fg_color=UI["bg"])
         self.transient(master)
@@ -697,7 +702,7 @@ class PhantomApp(ctk.CTk):
             return
         code, _pwd = get_pcloud_credentials()
         msg = message or ("Replace the stored link / password. Keys reload right after." if code
-                          else "Keys are loaded from a password-protected pCloud link. Enter it once.")
+                          else NO_KEYS_MSG)
         self._dialog = PCloudDialog(self, msg, self._save_pcloud, prefill_code=code)
 
     def _save_pcloud(self, code: str, password: str) -> None:
@@ -705,6 +710,13 @@ class PhantomApp(ctk.CTk):
             os.environ["IOC_PCLOUD_CODE"] = code  # this run only
             os.environ["IOC_PCLOUD_PASSWORD"] = password
             self._append_log("[!] Credential Manager unavailable - pCloud link kept for this session only")
+            messagebox.showwarning(
+                APP_NAME,
+                "The pCloud link could not be saved to Windows Credential Manager.\n\n"
+                "It will work until you close the app, but you'll be asked again next time.\n\n"
+                "Fix: install the keyring package and restart:\n    pip install keyring\n\n"
+                "(The built EXE already includes it.)",
+            )
         self._start_boot()
 
     # ------------------------------------------------------------ lookup
@@ -837,8 +849,8 @@ class PhantomApp(ctk.CTk):
                     if getattr(exc, "reason", "") == "rejected":
                         msg = f"pCloud did not accept the stored link / password.\n{msg}"
                     else:
-                        msg = "Keys are loaded from a password-protected pCloud link. Enter it once."
-                    self._set_status("Waiting for pCloud link — click Keys")
+                        msg = NO_KEYS_MSG
+                    self._set_status("No API keys yet — add config.json and restart, or click Keys for a pCloud link")
                     self._open_pcloud_dialog(msg)
                 elif kind == "boot_err":
                     self._set_status(str(payload))
