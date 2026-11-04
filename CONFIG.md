@@ -29,6 +29,9 @@ All of these have a free tier. You don't need every key: a source with an empty 
 | `otx_api_key` | AlienVault OTX | IP, domain, URL | otx.alienvault.com → sign up → **Settings → OTX Key** |
 | `greynoise_api_key` | GreyNoise | IP | viz.greynoise.io → sign up → **Account → API key** |
 | `shodan_api_key` | Shodan | IP | account.shodan.io → **API Key** |
+| `urlscan_api_key` | URLScan.io | Domain, URL | urlscan.io → sign up → **Settings & API** → new API key. **Search only:** the tool looks up existing scans and never submits a new one, so your URLs are never published. |
+| `pulsedive_api_key` | Pulsedive | IP, domain, URL | pulsedive.com → register → **Account** → API key. Free tier is small (about 50 requests/day), so it isn't live-checked at startup. |
+| `ipinfo_api_key` | IPinfo Lite | IP (context: ASN, country) | ipinfo.io → sign up → **dashboard/lite** → token. Free and unlimited. Shown as context, never scored. |
 | `groq_api_key` | Groq (AI summary) | AI summary | console.groq.com → **API Keys → Create** |
 | `nvidia_api_key`, `nvidia_summary_api_key`, `nvidia_upgrade_api_key`, `nvidia_gemma_api_key` | NVIDIA NIM (AI summary) | AI summary | build.nvidia.com → sign in → **Get API Key**. You can use the same key in all four fields. |
 
@@ -47,6 +50,9 @@ All of these have a free tier. You don't need every key: a source with an empty 
   "otx_api_key": "",
   "greynoise_api_key": "",
   "shodan_api_key": "",
+  "urlscan_api_key": "",
+  "pulsedive_api_key": "",
+  "ipinfo_api_key": "",
   "groq_api_key": "your-groq-key",
   "groq_model": "",
   "nvidia_api_key": "",
@@ -66,6 +72,24 @@ Run the tool. The log (`ioc_hunter_ai_combined.log`, next to the EXE) shows `key
 
 - `FAIL (empty)` means no key is set. That source is skipped.
 - `FAIL (bad length)` means the key looks wrong. It may have been copied with a missing character or an extra space.
+
+## Optional: load keys from a password-protected pCloud link
+
+Instead of a local `config.json`, you can keep the same JSON file in pCloud and share it with a password-protected public link.
+
+1. Upload your filled-in JSON to pCloud, create a share link, and set a link password.
+2. Run IOC Phantom. If no `config.json` is found, a window asks for the **share link** (or just its code) and the **link password**.
+3. Both are saved in **Windows Credential Manager** (requires the `keyring` package, installed by `build.bat` / `requirements.txt`). Next runs load the keys automatically, into memory only.
+
+Change or remove them later:
+
+- GUI: the **Keys** button.
+- CLI: `IOC_Phantom.exe --set-pcloud` or `IOC_Phantom.exe --reset-pcloud`.
+- For scripts: the `IOC_PCLOUD_CODE` / `IOC_PCLOUD_PASSWORD` environment variables override the stored values.
+
+When a pCloud link is stored, it is tried first. If pCloud is unreachable or refuses the password, the tool falls back to `config.json`.
+
+Renaming the file in pCloud doesn't break the link. Deleting and re-uploading it may create a new link, so enter the new one with **Keys**.
 
 ## Free-tier limits
 

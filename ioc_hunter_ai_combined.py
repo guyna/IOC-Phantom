@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 APP_NAME = "IOC Phantom"
-APP_VERSION = "9.5"
+APP_VERSION = "10.0"
 
 import base64
 import ipaddress
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -17,12 +18,19 @@ import threading
 import time
 import traceback
 from collections import deque
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, parse_qs
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+
+# One shared HTTP session: reuses TCP/TLS connections across calls to the same host.
+SESSION = requests.Session()
+_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+SESSION.mount("https://", _adapter)
+SESSION.mount("http://", _adapter)
 
 if getattr(sys, "frozen", False):
     APP_DIR = Path(sys.executable).resolve().parent
@@ -52,6 +60,13 @@ NVIDIA_SUMMARY_MODEL = "z-ai/glm-5.3-flash"
 NVIDIA_FALLBACK_MODEL = "openai/gpt-oss-20b"
 NVIDIA_UPGRADE_MODEL = "deepseek-ai/deepseek-v4.1-flash"
 NVIDIA_GEMMA_MODEL = "google/gemma-4-31b-it"
+# The pCloud link code and its password are NOT stored in the source / EXE.
+# They are entered once and kept in Windows Credential Manager (keyring),
+# or supplied via the IOC_PCLOUD_CODE / IOC_PCLOUD_PASSWORD environment variables.
+PCLOUD_META_URL = "https://eapi.pcloud.com/getpublinkdownload"
+KEYRING_SERVICE = "IOC Phantom"
+KEYRING_CODE = "pcloud_code"
+KEYRING_PASSWORD = "pcloud_password"
 
 
 TIMEOUT = 30
@@ -117,12 +132,158 @@ def parse_config_data(data: dict, source: str) -> dict:
         "otx": (data.get("otx_api_key") or "").strip(),
         "greynoise": (data.get("greynoise_api_key") or "").strip(),
         "shodan": (data.get("shodan_api_key") or "").strip(),
+        "urlscan": (data.get("urlscan_api_key") or "").strip(),
+        "pulsedive": (data.get("pulsedive_api_key") or "").strip(),
+        "ipinfo": (data.get("ipinfo_api_key") or "").strip(),
         "path": source,
     }
     say(f"[+] keys loaded from: {source}")
     for key, label, lo, hi in KEY_RULES:
         say(f"{label}: {key_status(cfg[key], lo, hi)}", logging.DEBUG)
     return cfg
+
+
+# ---------------------------------------------------------------- pCloud credentials
+
+class PCloudCredentialsNeeded(Exception):
+    """Raised (GUI mode) when keys can't be loaded and the user must enter / fix the pCloud code + password."""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        super().__init__(message or reason)
+        self.reason = reason  # "missing" | "rejected"
+        self.message = message or reason
+
+
+def parse_pcloud_code(text: str) -> str:
+    """Accept a bare link code or a full pCloud share URL (…?code=XXXX or …#…code=XXXX)."""
+    t = (text or "").strip().strip("\"'<>")
+    if not t:
+        return ""
+    if "://" in t or "code=" in t:
+        parts = urlsplit(t if "://" in t else "https://x/?" + t.split("?", 1)[-1])
+        for chunk in (parts.query, parts.fragment.split("?", 1)[-1], parts.fragment):
+            code = (parse_qs(chunk).get("code") or [""])[0].strip()
+            if code:
+                return code
+        return ""
+    return t if re.fullmatch(r"[A-Za-z0-9_-]{6,128}", t) else ""
+
+
+def _keyring_backend():
+    """Windows Credential Manager directly (robust inside a PyInstaller EXE); generic keyring elsewhere."""
+    try:
+        if sys.platform == "win32":
+            from keyring.backends.Windows import WinVaultKeyring
+            return WinVaultKeyring()
+        import keyring
+        return keyring.get_keyring()
+    except Exception as exc:  # keyring not installed / no backend
+        say(f"keyring unavailable: {exc}", logging.DEBUG)
+        return None
+
+
+def get_pcloud_credentials() -> tuple[str, str]:
+    """(code, password). Env vars win over the stored credentials. Empty strings when not set."""
+    code = os.environ.get("IOC_PCLOUD_CODE", "").strip()
+    password = os.environ.get("IOC_PCLOUD_PASSWORD", "")
+    if code:
+        return parse_pcloud_code(code), password
+    kr = _keyring_backend()
+    if kr is None:
+        return "", ""
+    try:
+        code = kr.get_password(KEYRING_SERVICE, KEYRING_CODE) or ""
+        password = kr.get_password(KEYRING_SERVICE, KEYRING_PASSWORD) or ""
+    except Exception as exc:
+        say(f"keyring read failed: {exc}", logging.DEBUG)
+        return "", ""
+    return code, password
+
+
+def save_pcloud_credentials(code: str, password: str) -> bool:
+    kr = _keyring_backend()
+    if kr is None:
+        say("[!] cannot store pCloud credentials: keyring is not available", logging.WARNING)
+        return False
+    try:
+        kr.set_password(KEYRING_SERVICE, KEYRING_CODE, code)
+        kr.set_password(KEYRING_SERVICE, KEYRING_PASSWORD, password or "")
+        return True
+    except Exception as exc:
+        say(f"[!] cannot store pCloud credentials: {exc}", logging.WARNING)
+        return False
+
+
+def clear_pcloud_credentials() -> None:
+    kr = _keyring_backend()
+    if kr is None:
+        return
+    for name in (KEYRING_CODE, KEYRING_PASSWORD):
+        try:
+            kr.delete_password(KEYRING_SERVICE, name)
+        except Exception:
+            pass
+
+
+def load_config_from_pcloud(code: str, password: str = "") -> tuple[dict | None, str]:
+    """GET only. Keys are read into memory. Indicators and reports are never uploaded.
+    Returns (cfg, problem). problem is '' on success, else a short reason."""
+    if not code:
+        return None, "no pCloud link code set"
+    say("[*] loading keys from pCloud (GET only, memory only)...")
+    params = {"code": code}
+    if password:
+        params["linkpassword"] = password
+    status, body, err = safe_get(PCLOUD_META_URL, params=params)
+    if err or not isinstance(body, dict):
+        say(f"[!] pCloud metadata failed: {err or 'unexpected response'}", logging.WARNING)
+        return None, f"pCloud unreachable ({err or 'unexpected response'})"
+    if body.get("result") != 0:
+        msg = str(body.get("error") or f"pCloud error {body.get('result')}")
+        say(f"[!] pCloud refused the link: {body.get('result')} {msg}", logging.WARNING)
+        return None, f"pCloud: {msg}"
+    hosts = body.get("hosts") or []
+    path = body.get("path") or ""
+    if not hosts or not path:
+        say("[!] pCloud metadata missing host/path", logging.WARNING)
+        return None, "pCloud metadata missing host/path"
+    file_url = "https://" + str(hosts[0]) + str(path)
+    try:
+        resp = SESSION.get(file_url, timeout=TIMEOUT)
+        resp.raise_for_status()
+        raw = resp.content.decode("utf-8-sig")
+        data = json.loads(raw)
+    except (requests.RequestException, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        say(f"[!] pCloud file download failed: {exc}", logging.WARNING)
+        return None, f"pCloud file download failed ({exc.__class__.__name__})"
+    if not isinstance(data, dict):
+        say("[!] pCloud file is not a JSON object", logging.WARNING)
+        return None, "pCloud file is not a JSON object"
+    return parse_config_data(data, "pCloud (memory)"), ""
+
+
+def prompt_pcloud_credentials_cli() -> bool:
+    """Console prompt for the pCloud code + password; stores them on success. False if skipped."""
+    import getpass
+    try:
+        raw = input("pCloud link (or code) - empty to skip: ").strip()
+    except EOFError:
+        return False
+    code = parse_pcloud_code(raw)
+    if not code:
+        if raw:
+            say("[!] could not read a pCloud code from that")
+        return False
+    try:
+        password = getpass.getpass("pCloud link password: ")
+    except EOFError:
+        password = ""
+    if save_pcloud_credentials(code, password):
+        say("[+] pCloud credentials saved to Windows Credential Manager")
+    else:
+        os.environ["IOC_PCLOUD_CODE"] = code  # keep for this run only
+        os.environ["IOC_PCLOUD_PASSWORD"] = password
+    return True
 
 
 def find_config() -> Path | None:
@@ -144,8 +305,17 @@ def find_config() -> Path | None:
 
 
 def load_config(*, interactive: bool = True) -> dict:
+    """Keys from pCloud (code + password from Credential Manager / env), else local config.json.
+    GUI mode (interactive=False) raises PCloudCredentialsNeeded so the window can ask for them."""
     err = "config load failed"
     while True:
+        code, password = get_pcloud_credentials()
+        problem = "no pCloud link code set"
+        if code:
+            remote, problem = load_config_from_pcloud(code, password)
+            if remote:
+                return remote
+        say(f"[!] {problem} - trying local config.json")
         path = find_config()
         if path is not None:
             try:
@@ -155,16 +325,22 @@ def load_config(*, interactive: bool = True) -> dict:
                 err = f"config.json is invalid JSON: {exc}"
                 say(f"[!] {err}")
         else:
-            err = "no config.json found (see CONFIG.md)"
+            err = f"no keys: {problem}, and no local config.json"
             say(f"[!] {err}")
         if not interactive:
-            raise FileNotFoundError(err)
+            raise PCloudCredentialsNeeded("missing" if not code else "rejected", err)
+        if not code or problem.startswith("pCloud:"):
+            if prompt_pcloud_credentials_cli():
+                continue
         try:
-            choice = input("[r] reload config    [q] quit\n> ")
+            choice = input("[r] reload config    [p] re-enter pCloud link    [q] quit\n> ")
         except EOFError:
             raise FileNotFoundError("config load failed")
-        if choice.strip().lower() in {"q", "quit", "exit"}:
+        choice = choice.strip().lower()
+        if choice in {"q", "quit", "exit"}:
             raise FileNotFoundError("config load cancelled")
+        if choice == "p":
+            prompt_pcloud_credentials_cli()
 
 
 
@@ -194,10 +370,15 @@ def safe_get(url: str, **kwargs) -> tuple[int | None, dict | list | str | None, 
     say(f"GET {redact_url(url)}", logging.DEBUG)
     timeout = kwargs.pop("timeout", TIMEOUT)
     try:
-        resp = requests.get(url, timeout=timeout, **kwargs)
+        resp = SESSION.get(url, timeout=timeout, **kwargs)
+    except requests.Timeout as exc:
+        msg = redact_url(str(exc))
+        say(f"GET timed out: {msg}", logging.ERROR)
+        return None, None, f"timeout: {msg}"
     except requests.RequestException as exc:
-        say(f"GET failed: {exc}", logging.ERROR)
-        return None, None, f"network error: {exc}"
+        msg = redact_url(str(exc))
+        say(f"GET failed: {msg}", logging.ERROR)
+        return None, None, f"network error: {msg}"
     say(f"GET {redact_url(url)} -> HTTP {resp.status_code}", logging.DEBUG)
     try:
         body = resp.json()
@@ -210,14 +391,19 @@ def safe_get(url: str, **kwargs) -> tuple[int | None, dict | list | str | None, 
 
 
 def safe_post(url: str, **kwargs) -> tuple[int | None, dict | list | str | None, str | None]:
-    say(f"POST {url}", logging.DEBUG)
+    say(f"POST {redact_url(url)}", logging.DEBUG)
     timeout = kwargs.pop("timeout", TIMEOUT)
     try:
-        resp = requests.post(url, timeout=timeout, **kwargs)
+        resp = SESSION.post(url, timeout=timeout, **kwargs)
+    except requests.Timeout as exc:
+        msg = redact_url(str(exc))
+        say(f"POST timed out: {msg}", logging.ERROR)
+        return None, None, f"timeout: {msg}"
     except requests.RequestException as exc:
-        say(f"POST failed: {exc}", logging.ERROR)
-        return None, None, f"network error: {exc}"
-    say(f"POST {url} -> HTTP {resp.status_code}", logging.DEBUG)
+        msg = redact_url(str(exc))
+        say(f"POST failed: {msg}", logging.ERROR)
+        return None, None, f"network error: {msg}"
+    say(f"POST {redact_url(url)} -> HTTP {resp.status_code}", logging.DEBUG)
     try:
         body = resp.json()
     except ValueError:
@@ -314,12 +500,34 @@ CACHE_TTL_NOT_FOUND = 2 * 3600  # new samples get uploaded; re-check sooner
 _cache_lock = threading.Lock()
 
 
-def _cache_db() -> sqlite3.Connection:
-    con = sqlite3.connect(CACHE_PATH, timeout=5)
+_cache_ready = False
+
+
+def _cache_init(con: sqlite3.Connection) -> None:
+    """Once per run: create the table, switch to WAL, drop rows past the longest TTL."""
+    global _cache_ready
     con.execute(
         "CREATE TABLE IF NOT EXISTS results (source TEXT, kind TEXT, indicator TEXT, "
         "found INTEGER, saved REAL, body TEXT, PRIMARY KEY (source, kind, indicator))"
     )
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
+    cur = con.execute(
+        "DELETE FROM results WHERE saved < ?", (time.time() - max(CACHE_TTL_FOUND, CACHE_TTL_NOT_FOUND),)
+    )
+    con.commit()
+    if cur.rowcount:
+        say(f"cache: pruned {cur.rowcount} expired rows", logging.DEBUG)
+    _cache_ready = True
+
+
+def _cache_db() -> sqlite3.Connection:
+    """Caller holds _cache_lock."""
+    con = sqlite3.connect(CACHE_PATH, timeout=5)
+    if not _cache_ready:
+        _cache_init(con)
     return con
 
 
@@ -419,6 +627,33 @@ def vt_get(url: str, **kwargs):
         say(f"[!] VirusTotal quota hit (key shared by the team) - waiting {VT_429_WAIT}s and retrying once...")
         time.sleep(VT_429_WAIT)
     return status, body, err
+
+
+def vt_attack_techniques(data: dict, n: int = 8) -> list[str]:
+    """ATT&CK lines from a VT behaviour summary.
+
+    VT returns `mitre_attack_techniques` as a list of {id, signature_description, ...},
+    but `attack_techniques` as a dict keyed by technique ID: {"T1055": [{description, ...}]}.
+    """
+    out: list[str] = []
+    techs = data.get("mitre_attack_techniques")
+    if isinstance(techs, list) and techs:
+        for t in techs:
+            if isinstance(t, dict) and t.get("id"):
+                out.append(f"{t.get('id')} {t.get('signature_description') or ''}".strip()[:120])
+            elif isinstance(t, str):
+                out.append(t)
+    else:
+        techs = data.get("attack_techniques")
+        if isinstance(techs, dict):
+            for tid, sigs in techs.items():
+                desc = ""
+                if isinstance(sigs, list) and sigs and isinstance(sigs[0], dict):
+                    desc = sigs[0].get("description") or sigs[0].get("signature_description") or ""
+                out.append(f"{tid} {desc}".strip()[:120])
+        elif isinstance(techs, list):
+            out = [str(t.get("id") if isinstance(t, dict) else t) for t in techs if t]
+    return [x for x in out if x][:n]
 
 
 def query_virustotal(file_hash: str, api_key: str) -> dict:
@@ -565,59 +800,60 @@ def query_virustotal(file_hash: str, api_key: str) -> dict:
     if not b_err and isinstance(b_body, dict):
         data = b_body.get("data") or b_body
         if isinstance(data, dict):
-            def take(key, n=6):
-                val = data.get(key) or []
-                if not isinstance(val, list):
-                    return []
-                out = []
-                for item in val:
-                    if isinstance(item, str):
-                        out.append(item)
-                    elif isinstance(item, dict):
-                        out.append(
-                            str(
-                                item.get("process_name")
-                                or item.get("hostname")
-                                or item.get("destination_ip")
-                                or item.get("ip")
-                                or item.get("cmd")
-                                or item.get("command")
-                                or item.get("path")
-                                or item.get("value")
-                                or item.get("key")
-                                or ""
+            try:
+                def take(key, n=6):
+                    val = data.get(key) or []
+                    if not isinstance(val, list):
+                        return []
+                    out = []
+                    for item in val:
+                        if isinstance(item, str):
+                            out.append(item)
+                        elif isinstance(item, dict):
+                            out.append(
+                                str(
+                                    item.get("process_name")
+                                    or item.get("hostname")
+                                    or item.get("destination_ip")
+                                    or item.get("ip")
+                                    or item.get("cmd")
+                                    or item.get("command")
+                                    or item.get("path")
+                                    or item.get("value")
+                                    or item.get("key")
+                                    or ""
+                                )
                             )
-                        )
-                return [x for x in out if x][:n]
+                    return [x for x in out if x][:n]
 
-            procs = take("processes_created") or take("command_executions")
-            dns = take("dns_lookups")
-            ips = take("ip_traffic") or take("ip_lookups")
-            written = take("files_written") or take("files_dropped")
-            mitre = [
-                f"{t.get('id')} {t.get('signature_description') or ''}".strip()[:120]
-                if isinstance(t, dict) else str(t)
-                for t in (data.get("attack_techniques") or data.get("mitre_attack_techniques") or [])[:8]
-                if (isinstance(t, dict) and t.get("id")) or isinstance(t, str)
-            ]
-            tags = take("tags", 10)
-            verdicts = take("verdicts")
-            result["iocs"] = vt_behaviour_iocs(data)
-            if verdicts:
-                behavior_lines.append("sandbox verdicts: " + ", ".join(verdicts))
-            if tags:
-                behavior_lines.append("behavior tags: " + ", ".join(tags))
-            if procs:
-                behavior_lines.append("ran: " + " | ".join(procs))
-            if dns:
-                behavior_lines.append("DNS: " + ", ".join(dns))
-            if ips:
-                behavior_lines.append("network: " + ", ".join(ips))
-            if written:
-                behavior_lines.append("wrote files: " + " | ".join(written))
-            if mitre:
-                behavior_lines.append("ATT&CK: " + " | ".join(mitre))
-            result["behavior"] = behavior_lines
+                procs = take("processes_created") or take("command_executions")
+                dns = take("dns_lookups")
+                ips = take("ip_traffic") or take("ip_lookups")
+                written = take("files_written") or take("files_dropped")
+                mitre = vt_attack_techniques(data)
+                tags = take("tags", 10)
+                verdicts = take("verdicts")
+                result["iocs"] = vt_behaviour_iocs(data)
+                if verdicts:
+                    behavior_lines.append("sandbox verdicts: " + ", ".join(verdicts))
+                if tags:
+                    behavior_lines.append("behavior tags: " + ", ".join(tags))
+                if procs:
+                    behavior_lines.append("ran: " + " | ".join(procs))
+                if dns:
+                    behavior_lines.append("DNS: " + ", ".join(dns))
+                if ips:
+                    behavior_lines.append("network: " + ", ".join(ips))
+                if written:
+                    behavior_lines.append("wrote files: " + " | ".join(written))
+                if mitre:
+                    behavior_lines.append("ATT&CK: " + " | ".join(mitre))
+                result["behavior"] = behavior_lines
+            except Exception as exc:  # odd sandbox data must not drop the detection score
+                behavior_lines = []
+                result.pop("behavior", None)
+                say(f"VirusTotal: behaviour summary skipped ({type(exc).__name__}: {exc})", logging.WARNING)
+                LOG.debug("VirusTotal behaviour parse error", exc_info=True)
     if behavior_lines:
         result["lines"].extend(behavior_lines)
     elif b_err:
@@ -854,6 +1090,9 @@ KEY_RULES = (
     ("otx", "OTX", 64, 64),
     ("greynoise", "GreyNoise", 64, 64),
     ("shodan", "Shodan", 32, 32),
+    ("urlscan", "URLScan", 30, 40),
+    ("pulsedive", "Pulsedive", 20, 128),
+    ("ipinfo", "IPinfo", 10, 40),
 )
 
 
@@ -866,7 +1105,7 @@ def key_status(value: str, lo: int, hi: int) -> str:
 
 
 def redact_url(url: str) -> str:
-    url = re.sub(r"(key=)[^&\s]+", r"\1***", url, flags=re.I)
+    url = re.sub(r"((?:key|linkpassword|code)=)[^&\s'\"]+", r"\1***", url, flags=re.I)
     return re.sub(r"(/users/)[^/?\s]+", r"\1***", url)  # VT key check puts the key in the path
 
 
@@ -1063,6 +1302,177 @@ def query_shodan(ip: str, api_key: str) -> dict:
         f"country: {data.get('country_name') or 'unknown'}",
         f"last update: {data.get('last_update') or 'unknown'}",
         f"vulns: {', '.join(list((data.get('vulns') or {}) )[:8]) or 'none'}",
+    ]
+    return result
+
+
+# ---------------------------------------------------------------- URLScan / Pulsedive / IPinfo
+
+URLSCAN_SEARCH_URL = "https://urlscan.io/api/v1/search/"
+URLSCAN_SEARCH_SIZE = 20
+PULSEDIVE_URL = "https://pulsedive.com/api/indicator.php"
+IPINFO_LITE_URL = "https://api.ipinfo.io/lite/{ip}"
+PULSEDIVE_RISK_POINTS = {"critical": 90, "high": 75, "medium": 45, "low": 15}
+
+
+def _es_quote(value: str) -> str:
+    """Quote a value for urlscan's ElasticSearch query-string syntax."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def query_urlscan(kind: str, value: str, api_key: str) -> dict:
+    """SEARCH ONLY - looks up scans that already exist. Never submits a new scan,
+    so client URLs/domains are never published on urlscan.io."""
+    gui_q = f"page.domain:{value}" if kind == "domain" else f"page.url:{_es_quote(value)}"
+    result = base_result("URLScan", f"https://urlscan.io/search/#{quote(gui_q, safe=':')}")
+    if not api_key:
+        result["error"] = "no URLScan API key"
+        result["lines"].append(result["error"])
+        return result
+    q = f"page.domain:{_es_quote(value)}" if kind == "domain" else f"page.url:{_es_quote(value)}"
+    status, body, err = safe_get(
+        URLSCAN_SEARCH_URL,
+        headers={"API-Key": api_key, "Accept": "application/json"},
+        params={"q": q, "size": URLSCAN_SEARCH_SIZE},
+    )
+    if err:
+        result["error"] = (
+            "URLScan API key rejected" if status in (401, 403)
+            else "URLScan quota exceeded" if status == 429
+            else "URLScan rejected the query" if status == 400
+            else err
+        )
+        result["lines"].append(result["error"])
+        return result
+    data = body if isinstance(body, dict) else {}
+    hits = [h for h in (data.get("results") or []) if isinstance(h, dict)]
+    total = data.get("total")
+    total = int(total) if isinstance(total, int) else len(hits)
+    result["ok"] = True
+    if not hits:
+        result["lines"].append("no existing URLScan scans (search only - nothing was submitted)")
+        return result
+
+    malicious = 0
+    max_score = None
+    ips: list[str] = []
+    for h in hits:
+        verdicts = h.get("verdicts") or {}
+        if isinstance(verdicts, dict):
+            if verdicts.get("malicious") is True:
+                malicious += 1
+            score = verdicts.get("score")
+            if isinstance(score, (int, float)):
+                max_score = score if max_score is None else max(max_score, score)
+        ip = str((h.get("page") or {}).get("ip") or "")
+        if ip and is_public_ip(ip) and ip not in ips:
+            ips.append(ip)
+
+    last = hits[0]  # newest first
+    task = last.get("task") or {}
+    page = last.get("page") or {}
+    uuid = str(last.get("_id") or task.get("uuid") or "")
+    result["found"] = True
+    result["scans"] = total
+    result["malicious_scans"] = malicious
+    result["iocs"] = [("ip", ip) for ip in ips[:10]]
+    if malicious:
+        result["signals"] = [(70, f"URLScan: {malicious}/{len(hits)} recent scans flagged malicious")]
+    if uuid:
+        result["links"].insert(0, f"https://urlscan.io/result/{uuid}/")
+    result["lines"] = [
+        f"scans: {total}" + (f" (latest {len(hits)} checked)" if total > len(hits) else ""),
+        f"flagged malicious: {malicious}/{len(hits)}" + (f" (max score {int(max_score)})" if max_score is not None else ""),
+        f"last scan: {task.get('time') or 'unknown'}",
+        f"last page: {clip(page.get('url') or task.get('url') or '', 120)}",
+        f"title: {clip(page.get('title') or 'none', 100)}",
+        f"hosting: {page.get('ip') or 'unknown'} | {page.get('country') or '?'} | "
+        f"{page.get('asnname') or page.get('asn') or 'unknown'}",
+        f"HTTP status: {page.get('status') or 'unknown'} | server: {page.get('server') or 'unknown'}",
+    ]
+    return result
+
+
+def query_pulsedive(value: str, api_key: str) -> dict:
+    """Pulsedive covers IPs, domains and URLs (not file hashes)."""
+    result = base_result("Pulsedive", f"https://pulsedive.com/indicator/?ioc={quote(base64.b64encode(value.encode()).decode(), safe='')}")
+    if not api_key:
+        result["error"] = "no Pulsedive API key"
+        result["lines"].append(result["error"])
+        return result
+    status, body, err = safe_get(PULSEDIVE_URL, params={"indicator": value, "key": api_key})
+    if status == 404:
+        result["ok"] = True
+        result["lines"].append("not found on Pulsedive")
+        return result
+    if err:
+        result["error"] = (
+            "Pulsedive API key rejected" if status in (401, 403)
+            else "Pulsedive quota exceeded (free: 50/day)" if status == 429
+            else err
+        )
+        result["lines"].append(result["error"])
+        return result
+    data = body if isinstance(body, dict) else {}
+    if data.get("error"):
+        result["ok"] = True
+        result["lines"].append(f"Pulsedive: {clip(data.get('error'), 100)}")
+        return result
+    risk = str(data.get("risk") or "unknown").lower()
+    threats = [t for t in (data.get("threats") or []) if isinstance(t, dict)]
+    feeds = [f for f in (data.get("feeds") or []) if isinstance(f, dict)]
+    factors = [f for f in (data.get("riskfactors") or []) if isinstance(f, dict)]
+    result["ok"] = True
+    result["found"] = True
+    result["risk"] = risk
+    if isinstance(data.get("iid"), int):
+        result["links"] = [f"https://pulsedive.com/indicator/?iid={data['iid']}"]
+    threat_names = [str(t.get("name")) for t in threats if t.get("name")]
+    if threat_names:
+        result["family"] = threat_names[0]
+    pts = PULSEDIVE_RISK_POINTS.get(risk)
+    if pts and pts >= 30:
+        result["signals"] = [(pts, f"Pulsedive risk {risk}")]
+    result["lines"] = [
+        f"risk: {risk}" + (f" (recommended: {data.get('risk_recommended')})"
+                           if data.get("risk_recommended") and str(data.get("risk_recommended")).lower() != risk else ""),
+        f"threats: {', '.join(threat_names[:6]) or 'none'}",
+        "feeds: " + (", ".join(
+            f"{f.get('name')}" + (f" ({f.get('organization')})" if f.get("organization") else "") for f in feeds[:6]
+        ) or "none"),
+        "risk factors: " + (", ".join(str(f.get("description")) for f in factors[:6] if f.get("description")) or "none"),
+        f"last seen: {data.get('stamp_seen') or 'unknown'}",
+    ]
+    return result
+
+
+def query_ipinfo(ip: str, api_key: str) -> dict:
+    """IPinfo Lite (free, unlimited): ASN + country. Context only, never scored."""
+    result = base_result("IPinfo", f"https://ipinfo.io/{ip}")
+    if not api_key:
+        result["error"] = "no IPinfo token"
+        result["lines"].append(result["error"])
+        return result
+    status, body, err = safe_get(
+        IPINFO_LITE_URL.format(ip=ip),
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+    )
+    if err:
+        result["error"] = "IPinfo token rejected" if status in (401, 403) else err
+        result["lines"].append(result["error"])
+        return result
+    data = body if isinstance(body, dict) else {}
+    result["ok"] = True
+    if not data.get("asn") and not data.get("country"):
+        result["lines"].append("no IPinfo data (bogon / unannounced IP)")
+        return result
+    result["found"] = True
+    result["asn"] = str(data.get("asn") or "")
+    result["lines"] = [
+        f"asn: {data.get('asn') or 'unknown'} {data.get('as_name') or ''}".rstrip(),
+        f"as domain: {data.get('as_domain') or 'unknown'}",
+        f"country: {data.get('country') or 'unknown'} ({data.get('country_code') or '?'})",
+        f"continent: {data.get('continent') or 'unknown'}",
     ]
     return result
 
@@ -1473,7 +1883,7 @@ def vt_behaviour_iocs(data: dict) -> list[tuple[str, str]]:
     for item in data.get("http_conversations") or []:
         url = item.get("url") if isinstance(item, dict) else None
         if isinstance(url, str) and url:
-            host = re.sub(r"^\w+://", "", url).split("/")[0].split(":")[0]
+            host = url_host(url)
             if not is_noise_domain(host) and not (re.match(r"^[\d.]+$", host) and not is_public_ip(host)):
                 out.append(("url", url))
     for key in ("files_dropped", "files_written"):
@@ -1528,6 +1938,8 @@ def collect_iocs(indicator: str, results: list[dict], also_self: tuple = ()) -> 
             value = value.strip()
             if not value or value.lower() in self_ids:
                 continue
+            if kind == "ip" and value.count(":") == 1 and value.split(":")[0].lower() in self_ids:
+                continue  # the queried IP coming back as ip:port from the sandbox
             key = (kind, value.lower() if kind != "file" else value)
             srcs = merged.setdefault(key, [])
             if r["source"] not in srcs:
@@ -1634,6 +2046,9 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
     elif vt.get("sig_valid") and vt.get("signer"):
         notes.append(f"validly signed by {vt['signer']}")
 
+    if by.get("Pulsedive", {}).get("found") and by["Pulsedive"].get("risk") == "none":
+        notes.append("Pulsedive risk none")
+
     pulses = int(otx.get("pulses") or 0)
     if otx.get("found") and pulses:
         signals.append((60 if pulses >= 5 else 35, f"OTX {pulses} pulses"))
@@ -1673,6 +2088,7 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
         or tfox.get("family")
         or uhaus.get("family")
         or ", ".join(vt.get("families") or [])
+        or by.get("Pulsedive", {}).get("family")
         or ""
     )
     roles = vt.get("categories") or []
@@ -2053,15 +2469,18 @@ def save_report(file_hash: str, text: str) -> Path:
 def usage() -> None:
     say("Usage:")
     say("  IOC_Phantom.exe")
-    say("  IOC_Phantom.exe <MD5|SHA1|SHA256|IPv4|domain|URL>")
+    say("  IOC_Phantom.exe <IOC> [<IOC> ...]      (MD5|SHA1|SHA256|IPv4|domain|URL)")
     say("  python ioc_hunter_ai_combined.py <MD5|SHA1|SHA256|IPv4|domain|URL>")
     say("  python ioc_hunter_ai_combined.py --gui")
     say("  python ioc_hunter_ai_combined.py --cli")
+    say("  python ioc_hunter_ai_combined.py --set-pcloud     (enter pCloud link + password)")
+    say("  python ioc_hunter_ai_combined.py --reset-pcloud   (forget stored pCloud link)")
     say("")
     say("No argument opens the GUI. Pass an IOC or --cli for the console.")
     say("Defanged input is fine (1.2.3[.]4, evil[.]com, hxxp://...).")
     say("Results are cached for 24h (not-found: 2h). Prefix ! to skip the cache: !evil.com")
-    say("Keys load from config.json next to the EXE/script (see CONFIG.md).")
+    say("Keys load from pCloud into memory (link + password kept in Windows Credential Manager).")
+    say("Local config.json is the fallback.")
     say(f"Log file: {LOG_PATH}")
     say("Reports go to reports/")
 
@@ -2109,6 +2528,8 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("Shodan", lambda: query_shodan(indicator, cfg.get("shodan") or "")),
             job("Hybrid Analysis", lambda: query_ha_ip(indicator, cfg.get("ha") or "")),
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "ip")),
+            job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
+            job("IPinfo", lambda: query_ipinfo(indicator, cfg.get("ipinfo") or "")),
         ]
         label = "IPv4"
     elif kind == "domain":
@@ -2118,6 +2539,8 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "domain")),
             job("OTX", lambda: query_otx("domain", "domain", indicator, cfg.get("otx") or "")),
             job("Hybrid Analysis", lambda: query_ha_terms("domain", indicator, cfg.get("ha") or "")),
+            job("URLScan", lambda: query_urlscan("domain", indicator, cfg.get("urlscan") or "")),
+            job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
         ]
         label = "Domain"
     elif kind == "url":
@@ -2127,6 +2550,8 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "url")),
             job("OTX", lambda: query_otx("url", "url", indicator, cfg.get("otx") or "")),
             job("Hybrid Analysis", lambda: query_ha_terms("url", indicator, cfg.get("ha") or "")),
+            job("URLScan", lambda: query_urlscan("url", indicator, cfg.get("urlscan") or "")),
+            job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
         ]
         label = "URL"
     else:
@@ -2258,10 +2683,23 @@ def process_raw(raw: str | None, cfg: dict) -> int | None:
 # ---------------------------------------------------------------- startup key check
 
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-KEY_CHECK_TIMEOUT = 8
+KEY_CHECK_TIMEOUT = 15
+KEY_CHECK_RETRIES = 1  # extra attempts after a timeout
 
 
 def _probe(name: str, key: str):
+    """Run one key check; retry only when the server timed out."""
+    result = _probe_once(name, key)
+    for attempt in range(KEY_CHECK_RETRIES):
+        status, _body, err = result
+        if status is not None or not (err or "").startswith("timeout"):
+            break
+        say(f"key check {name}: timed out, retry {attempt + 1}/{KEY_CHECK_RETRIES}", logging.DEBUG)
+        result = _probe_once(name, key)
+    return result
+
+
+def _probe_once(name: str, key: str):
     t = KEY_CHECK_TIMEOUT
     if name == "VirusTotal":
         return safe_get(f"https://www.virustotal.com/api/v3/users/{key}", headers={"x-apikey": key}, timeout=t)
@@ -2279,6 +2717,10 @@ def _probe(name: str, key: str):
         return safe_get("https://otx.alienvault.com/api/v1/users/me", headers={"X-OTX-API-KEY": key}, timeout=t)
     if name == "Shodan":
         return safe_get("https://api.shodan.io/api-info", params={"key": key}, timeout=t)
+    if name == "URLScan":
+        return safe_get("https://urlscan.io/user/quotas/", headers={"API-Key": key}, timeout=t)
+    if name == "IPinfo":
+        return safe_get("https://api.ipinfo.io/lite/8.8.8.8", headers={"Authorization": f"Bearer {key}"}, timeout=t)
     if name == "Groq":
         return safe_get("https://api.groq.com/openai/v1/models", headers={"Authorization": f"Bearer {key}"}, timeout=t)
     raise ValueError(name)
@@ -2287,8 +2729,10 @@ def _probe(name: str, key: str):
 LIVE_CHECKS = (
     ("VirusTotal", "vt"), ("Hybrid Analysis", "ha"), ("abuse.ch", "bazaar"), ("AbuseIPDB", "abuseipdb"),
     ("GreyNoise", "greynoise"), ("OTX", "otx"), ("Shodan", "shodan"), ("Groq", "groq"),
+    ("URLScan", "urlscan"), ("IPinfo", "ipinfo"),
 )
-FORMAT_ONLY = (  # NVIDIA has no cheap authenticated endpoint - format check only
+FORMAT_ONLY = (  # no cheap authenticated endpoint (NVIDIA) or every call costs quota (Pulsedive, 50/day)
+    ("Pulsedive", "pulsedive", 20, 128),
     ("NVIDIA base", "nvidia", 20, 120), ("NVIDIA GLM", "nvidia_summary", 20, 120),
     ("NVIDIA upgrade", "nvidia_upgrade", 20, 120), ("NVIDIA Gemma", "nvidia_gemma", 20, 120),
 )
@@ -2297,6 +2741,8 @@ FORMAT_ONLY = (  # NVIDIA has no cheap authenticated endpoint - format check onl
 def _probe_verdict(name: str, status, body, err) -> str:
     """'' when the key works, otherwise a short problem."""
     if status is None:
+        if (err or "").startswith("timeout"):
+            return "timed out - service slow, may still work"
         return "no connection"
     if status in (401, 403):
         return "key rejected"
@@ -2365,10 +2811,23 @@ def wants_gui(argv: list[str]) -> bool:
         return True
     if "--cli" in args:
         return False
+    if any(a in {"--set-pcloud", "--reset-pcloud"} for a in args):
+        return False
     return not any(a not in {"--gui", "--cli"} for a in args)
 
 
 def run_cli(argv: list[str]) -> int:
+    flags = set(argv[1:])
+    if "--reset-pcloud" in flags:
+        clear_pcloud_credentials()
+        say("[+] stored pCloud link and password removed")
+        if flags <= {"--reset-pcloud", "--cli"}:
+            return 0
+    if "--set-pcloud" in flags:
+        if not prompt_pcloud_credentials_cli():
+            return 1
+        if flags <= {"--set-pcloud", "--cli"}:
+            return 0
     try:
         cfg = load_config(interactive=True)
     except FileNotFoundError as exc:
@@ -2380,9 +2839,11 @@ def run_cli(argv: list[str]) -> int:
         say(f"[!] API check skipped: {exc}")
 
     code = 0
-    ioc_args = [a for a in argv[1:] if a not in {"--cli", "--gui"}]
-    if ioc_args:
-        code = process_raw(ioc_args[0], cfg) or 0
+    ioc_args = [a for a in argv[1:] if a not in {"--cli", "--gui", "--set-pcloud", "--reset-pcloud"}]
+    for i, arg in enumerate(ioc_args, 1):
+        if len(ioc_args) > 1:
+            say(f"\n[*] batch {i}/{len(ioc_args)}: {arg}")
+        code = max(code, process_raw(arg, cfg) or 0)
 
     while True:
         result = process_raw(ask_hash(), cfg)

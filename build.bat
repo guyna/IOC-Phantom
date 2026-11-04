@@ -8,7 +8,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name IOC_Phantom --hidden-import customtkinter --hidden-import darkdetect --hidden-import gui --collect-all customtkinter ioc_hunter_ai_combined.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name IOC_Phantom --hidden-import customtkinter --hidden-import darkdetect --hidden-import gui --hidden-import keyring.backends.Windows --collect-all customtkinter ioc_hunter_ai_combined.py
 if errorlevel 1 (
   echo [!] PyInstaller failed
   exit /b 1
@@ -20,10 +20,11 @@ if not exist dist\IOC_Phantom.exe (
 )
 
 copy /Y dist\IOC_Phantom.exe IOC_Phantom.exe >nul
-if not exist config.json copy /Y config.example.json config.json >nul
+if not exist config.json if exist config.example.json copy /Y config.example.json config.json >nul
 
 echo.
 echo [+] Ready: IOC_Phantom.exe
-echo     Put API keys in config.json next to the EXE.
+echo     First run asks for the pCloud link + password (saved in Windows Credential Manager).
+    Optional fallback: config.json next to the EXE.
 echo     Reports go to reports\
 endlocal

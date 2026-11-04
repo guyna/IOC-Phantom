@@ -3,7 +3,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = ['customtkinter', 'darkdetect', 'gui']
+hiddenimports = ['customtkinter', 'darkdetect', 'gui', 'keyring.backends.Windows']
 tmp_ret = collect_all('customtkinter')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 

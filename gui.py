@@ -1,10 +1,11 @@
-"""Desktop GUI for IOC Phantom."""
+"""Desktop GUI for IOC Phantom — v10 dashboard layout."""
 
 from __future__ import annotations
 
 import logging
 import os
 import queue
+import subprocess
 import sys
 import threading
 import traceback
@@ -17,17 +18,22 @@ from ioc_hunter_ai_combined import (
     APP_NAME,
     APP_VERSION,
     LOG,
-    classify_input,
+    PCloudCredentialsNeeded,
     check_keys,
+    classify_input,
+    get_pcloud_credentials,
     load_config,
+    parse_pcloud_code,
     run_lookup,
+    save_pcloud_credentials,
 )
 
 # Spectral dark theme — charcoal + cyan accent
 UI = {
     "bg": "#0b1016",
     "panel": "#121923",
-    "panel_hi": "#182231",
+    "panel_hi": "#1a2533",
+    "select": "#1d3340",
     "border": "#243041",
     "text": "#e8eef6",
     "muted": "#8b9bb0",
@@ -36,18 +42,31 @@ UI = {
     "accent_fg": "#042f2e",
 }
 
+# band -> (badge bg, text color)
 BAND_COLORS = {
-    "HIGH": ("#3f1218", "#fda4af"),
-    "MEDIUM": ("#3b2410", "#fdba74"),
-    "LOW": ("#10291c", "#86efac"),
-    "UNKNOWN": ("#182231", "#cbd5e1"),
+    "HIGH": ("#4c1d24", "#fda4af"),
+    "MEDIUM": ("#4a2c10", "#fdba74"),
+    "LOW": ("#12341f", "#86efac"),
+    "UNKNOWN": ("#1a2533", "#cbd5e1"),
 }
 
+# source state -> (dot color, metric text color)
 LIGHT = {
-    "ok": ("#14532d", "#86efac", "found"),
-    "miss": ("#713f12", "#fde68a", "not found"),
-    "error": ("#7f1d1d", "#fecaca", "error"),
-    "idle": ("#182231", "#94a3b8", "—"),
+    "ok": ("#4ade80", UI["text"]),
+    "miss": ("#facc15", UI["muted"]),
+    "error": ("#f87171", "#fca5a5"),
+}
+
+# Sources whose row click copies a client-ready snippet
+COPYABLE = {"VirusTotal", "AbuseIPDB"}
+
+ABUSE_FIELDS = {
+    "confidence": "Abuse Confidence",
+    "reports": "Total Reports",
+    "country": "Country",
+    "isp": "ISP",
+    "usage": "Usage Type",
+    "domain": "Domain",
 }
 
 
@@ -61,8 +80,7 @@ def _strip_heading(text: str, headings: tuple[str, ...]) -> str:
 
 
 def _strip_ioc_label(text: str) -> str:
-    body = (text or "").strip()
-    return _strip_heading(body, ("IOCs (defanged)", "IOCs"))
+    return _strip_heading((text or "").strip(), ("IOCs (defanged)", "IOCs"))
 
 
 def _source_state(result: dict) -> str:
@@ -71,6 +89,82 @@ def _source_state(result: dict) -> str:
     if result.get("found"):
         return "ok"
     return "miss"
+
+
+def _int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def source_metric(result: dict) -> str:
+    """Short headline number for the source list."""
+    state = _source_state(result)
+    if state == "error":
+        return "error"
+    if state == "miss":
+        return "not found"
+    source = str(result.get("source") or "")
+    if source == "URLScan":
+        mal = _int(result.get("malicious_scans")) or 0
+        return f"{mal} malicious" if mal else f"{_int(result.get('scans')) or 0} scans"
+    if source == "Pulsedive":
+        return str(result.get("risk") or "found")[:18]
+    if source == "IPinfo":
+        return str(result.get("asn") or "found")[:18]
+    engines = _int(result.get("engines"))
+    if engines:
+        return f"{_int(result.get('malicious')) or 0}/{engines}"
+    score = _int(result.get("abuse_score"))
+    if score is not None:
+        return f"{score}/100"
+    for key in ("classification", "verdict"):
+        val = str(result.get(key) or "").strip()
+        if val:
+            return val[:18]
+    pulses = result.get("pulses")
+    if isinstance(pulses, int):
+        return f"{pulses} pulses"
+    if isinstance(pulses, list):
+        return f"{len(pulses)} pulses"
+    family = str(result.get("family") or "").strip()
+    return family[:18] if family else "found"
+
+
+def _md_cell(value: str) -> str:
+    return str(value).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def copy_snippet(result: dict, indicator: str = "") -> str:
+    """Client-ready text for VirusTotal / AbuseIPDB. '' when there is nothing to copy."""
+    source = str(result.get("source") or "")
+    state = _source_state(result)
+    if source == "VirusTotal":
+        if state == "error":
+            return ""
+        if state == "miss":
+            return "VT Score: not found"
+        engines = _int(result.get("engines")) or 0
+        return f"VT Score: {_int(result.get('malicious')) or 0}/{engines}"
+    if source == "AbuseIPDB":
+        if state != "ok":
+            return ""
+        rows: list[tuple[str, str]] = []
+        if indicator:
+            rows.append(("IP Address", indicator))
+        for line in result.get("lines") or []:
+            key, sep, val = str(line).partition(":")
+            if not sep:
+                continue
+            label = ABUSE_FIELDS.get(key.strip().lower(), key.strip().title())
+            rows.append((label, val.strip()))
+        if not rows:
+            return ""
+        out = ["| Field | Value |", "|---|---|"]
+        out += [f"| {_md_cell(k)} | {_md_cell(v)} |" for k, v in rows]
+        return "\n".join(out)
+    return ""
 
 
 class GuiStatusHandler(logging.Handler):
@@ -88,22 +182,97 @@ class GuiStatusHandler(logging.Handler):
             pass
 
 
+class PCloudDialog(ctk.CTkToplevel):
+    """Ask for the pCloud share link (or code) + link password. Calls on_save(code, password)."""
+
+    def __init__(self, master, message: str, on_save, prefill_code: str = "") -> None:
+        super().__init__(master)
+        self.title(f"{APP_NAME} — pCloud keys")
+        try:
+            master.update_idletasks()
+            x = master.winfo_rootx() + max(0, (master.winfo_width() - 520) // 2)
+            y = master.winfo_rooty() + max(0, (master.winfo_height() - 300) // 3)
+            self.geometry(f"520x300+{x}+{y}")
+        except Exception:
+            self.geometry("520x300")
+        self.resizable(False, False)
+        self.configure(fg_color=UI["bg"])
+        self.transient(master)
+        self.on_save = on_save
+        sans = ctk.CTkFont(family="Segoe UI", size=13)
+        cap = ctk.CTkFont(family="Segoe UI", size=11, weight="bold")
+
+        ctk.CTkLabel(
+            self, text="Enter the pCloud share link and its password", font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            text_color=UI["text"], anchor="w",
+        ).pack(fill="x", padx=20, pady=(18, 2))
+        self.msg = ctk.CTkLabel(self, text=message, font=sans, text_color=UI["muted"], anchor="w", wraplength=480, justify="left")
+        self.msg.pack(fill="x", padx=20, pady=(0, 10))
+
+        ctk.CTkLabel(self, text="SHARE LINK OR CODE", font=cap, text_color=UI["muted"], anchor="w").pack(fill="x", padx=20)
+        self.code = ctk.CTkEntry(self, height=34, font=sans, fg_color=UI["panel"], border_color=UI["border"])
+        self.code.pack(fill="x", padx=20, pady=(2, 8))
+        if prefill_code:
+            self.code.insert(0, prefill_code)
+
+        ctk.CTkLabel(self, text="LINK PASSWORD", font=cap, text_color=UI["muted"], anchor="w").pack(fill="x", padx=20)
+        self.pwd = ctk.CTkEntry(self, height=34, font=sans, show="•", fg_color=UI["panel"], border_color=UI["border"])
+        self.pwd.pack(fill="x", padx=20, pady=(2, 12))
+        self.pwd.bind("<Return>", lambda _e: self._save())
+        self.code.bind("<Return>", lambda _e: self.pwd.focus_set())
+
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=20)
+        ctk.CTkLabel(row, text="Stored in Windows Credential Manager", font=ctk.CTkFont(family="Segoe UI", size=11),
+                     text_color=UI["muted"]).pack(side="left")
+        ctk.CTkButton(row, text="Save and load keys", width=150, height=34, command=self._save,
+                      fg_color=UI["accent_dim"], hover_color=UI["accent"], text_color=UI["accent_fg"],
+                      font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold")).pack(side="right")
+        ctk.CTkButton(row, text="Cancel", width=80, height=34, command=self.destroy, fg_color=UI["panel_hi"],
+                      hover_color=UI["border"], text_color=UI["text"], font=sans).pack(side="right", padx=(0, 8))
+
+        self.after(150, self._grab)
+
+    def _grab(self) -> None:
+        try:
+            self.lift()
+            self.grab_set()
+            (self.pwd if self.code.get() else self.code).focus_set()
+        except Exception:
+            pass
+
+    def _save(self) -> None:
+        raw = self.code.get().strip()
+        code = parse_pcloud_code(raw)
+        if not code:
+            self.msg.configure(text="Could not read a pCloud code from that link. Paste the full share link.", text_color="#fca5a5")
+            return
+        password = self.pwd.get()
+        self.destroy()
+        self.on_save(code, password)
+
+
 class PhantomApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"{APP_NAME} v{APP_VERSION}")
-        self.geometry("1180x900")
-        self.minsize(920, 700)
+        self.geometry("1200x900")
+        self.minsize(980, 720)
         self.configure(fg_color=UI["bg"])
 
         self.cfg: dict | None = None
         self.busy = False
+        self.booting = False
         self.report_path: Path | None = None
         self.last_value: str | None = None
         self.last_kind: str | None = None
-        self._source_results: list[dict] = []
+        self._all_sources_text = ""
+        self._source_results: dict[str, dict] = {}
         self._source_blocks: dict[str, str] = {}
-        self._light_btns: dict[str, ctk.CTkButton] = {}
+        self._rows: dict[str, dict] = {}
+        self._selected: str | None = None
+        self._dialog: PCloudDialog | None = None
+
         self.status_q: queue.Queue[str] = queue.Queue()
         self.result_q: queue.Queue[tuple[str, object]] = queue.Queue()
         self._log_handler = GuiStatusHandler(self.status_q)
@@ -112,242 +281,204 @@ class PhantomApp(ctk.CTk):
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(80, self._poll)
-        threading.Thread(target=self._boot, daemon=True).start()
+        self._start_boot()
+
+    # ------------------------------------------------------------ layout
 
     def _build(self) -> None:
-        mono = ctk.CTkFont(family="Consolas", size=13)
-        title_font = ctk.CTkFont(size=26, weight="bold")
-        sub_font = ctk.CTkFont(size=12)
-        card_font = ctk.CTkFont(size=18, weight="bold")
-        self._cap_font = ctk.CTkFont(size=11)
-        self._mono = mono
+        self._sans = ctk.CTkFont(family="Segoe UI", size=13)
+        self._sans_bold = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
+        self._body = ctk.CTkFont(family="Segoe UI", size=14)
+        self._mono = ctk.CTkFont(family="Consolas", size=13)
+        self._mono_bold = ctk.CTkFont(family="Consolas", size=13, weight="bold")
+        self._cap = ctk.CTkFont(family="Segoe UI", size=11, weight="bold")
+        self._small = ctk.CTkFont(family="Segoe UI", size=11)
 
-        brand = ctk.CTkFrame(self, fg_color="transparent")
-        brand.pack(fill="x", padx=16, pady=(16, 2))
-        ctk.CTkLabel(
-            brand,
-            text=APP_NAME,
-            font=title_font,
-            text_color=UI["accent"],
-            anchor="w",
-        ).pack(side="left")
-        ctk.CTkLabel(
-            brand,
-            text=f"v{APP_VERSION}  ·  threat intel triage",
-            font=sub_font,
-            text_color=UI["muted"],
-            anchor="w",
-        ).pack(side="left", padx=(12, 0), pady=(8, 0))
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(3, weight=3)
+        self.grid_rowconfigure(4, weight=2)
 
-        row = ctk.CTkFrame(self, fg_color="transparent")
-        row.pack(fill="x", padx=12, pady=8)
+        # ── header + search
+        top = ctk.CTkFrame(self, fg_color=UI["panel"], corner_radius=0)
+        top.grid(row=0, column=0, sticky="ew")
+        bar = ctk.CTkFrame(top, fg_color="transparent")
+        bar.pack(fill="x", padx=18, pady=(12, 10))
+
+        ctk.CTkLabel(bar, text=APP_NAME, font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
+                     text_color=UI["accent"]).pack(side="left")
+        ctk.CTkLabel(bar, text=f"v{APP_VERSION}", font=self._small, text_color=UI["muted"]).pack(
+            side="left", padx=(6, 18), pady=(6, 0))
+
         self.entry = ctk.CTkEntry(
-            row,
-            placeholder_text="Paste hash / IPv4 / domain / URL (defanged OK)",
-            height=40,
-            fg_color=UI["panel"],
-            border_color=UI["border"],
-            text_color=UI["text"],
-            placeholder_text_color=UI["muted"],
+            bar, placeholder_text="Paste hash / IPv4 / domain / URL (defanged OK)", height=38, font=self._mono,
+            fg_color=UI["bg"], border_color=UI["border"], text_color=UI["text"], placeholder_text_color=UI["muted"],
         )
         self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.entry.bind("<Return>", lambda _e: self._hunt())
+
+        self.paste_btn = self._ghost_btn(bar, "Paste & Hunt", self._paste_and_hunt, width=110, height=38)
+        self.paste_btn.pack(side="left", padx=(0, 8))
+
         self.skip_cache = ctk.CTkCheckBox(
-            row,
-            text="Skip cache",
-            text_color=UI["muted"],
-            fg_color=UI["accent_dim"],
-            hover_color=UI["accent"],
-            border_color=UI["border"],
+            bar, text="Fresh", width=64, font=self._sans, text_color=UI["muted"], fg_color=UI["accent_dim"],
+            hover_color=UI["accent"], border_color=UI["border"], checkbox_width=18, checkbox_height=18,
         )
-        self.skip_cache.pack(side="left", padx=6)
+        self.skip_cache.pack(side="left", padx=(2, 8))
+
         self.hunt_btn = ctk.CTkButton(
-            row,
-            text="Hunt",
-            width=100,
-            height=40,
-            command=self._hunt,
-            state="disabled",
-            fg_color=UI["accent_dim"],
-            hover_color=UI["accent"],
-            text_color=UI["accent_fg"],
-            font=ctk.CTkFont(size=14, weight="bold"),
+            bar, text="Hunt", width=90, height=38, command=self._hunt, state="disabled",
+            fg_color=UI["accent_dim"], hover_color=UI["accent"], text_color=UI["accent_fg"], font=self._sans_bold,
         )
         self.hunt_btn.pack(side="left", padx=(0, 6))
-        self.rescan_btn = ctk.CTkButton(
-            row,
-            text="Rescan",
-            width=100,
-            height=40,
-            command=self._rescan,
-            state="disabled",
-            fg_color=UI["panel_hi"],
-            hover_color=UI["border"],
-            text_color=UI["text"],
-            border_width=1,
-            border_color=UI["border"],
-            font=ctk.CTkFont(size=14, weight="bold"),
+        self.rescan_btn = self._ghost_btn(bar, "Rescan", self._rescan, width=76, height=38)
+        self.rescan_btn.configure(state="disabled")
+        self.rescan_btn.pack(side="left", padx=(0, 6))
+        self.keys_btn = self._ghost_btn(bar, "Keys", self._open_pcloud_dialog, width=56, height=38)
+        self.keys_btn.pack(side="left")
+
+        self.progress = ctk.CTkProgressBar(top, height=3, corner_radius=0, fg_color=UI["panel"],
+                                           progress_color=UI["accent"], mode="indeterminate")
+        self.progress.pack(fill="x", side="bottom")
+        self.progress.set(0)
+
+        # ── verdict strip
+        verdict = self._panel(self)
+        verdict.grid(row=1, column=0, sticky="ew", padx=18, pady=(14, 8))
+        verdict.grid_columnconfigure(2, weight=1)
+
+        score_col = ctk.CTkFrame(verdict, fg_color="transparent")
+        score_col.grid(row=0, column=0, sticky="w", padx=(18, 22), pady=10)
+        ctk.CTkLabel(score_col, text="RISK SCORE", font=self._cap, text_color=UI["muted"], anchor="w").pack(anchor="w")
+        srow = ctk.CTkFrame(score_col, fg_color="transparent")
+        srow.pack(anchor="w")
+        self.score_value = ctk.CTkLabel(srow, text="—", font=ctk.CTkFont(family="Segoe UI", size=32, weight="bold"),
+                                        text_color=UI["text"])
+        self.score_value.pack(side="left")
+        self.score_max = ctk.CTkLabel(srow, text="", font=self._body, text_color=UI["muted"])
+        self.score_max.pack(side="left", padx=(2, 0), pady=(10, 0))
+
+        self.band_badge = ctk.CTkLabel(verdict, text="  —  ", font=self._sans_bold, corner_radius=6,
+                                       fg_color=BAND_COLORS["UNKNOWN"][0], text_color=BAND_COLORS["UNKNOWN"][1],
+                                       height=28)
+        self.band_badge.grid(row=0, column=1, sticky="w", padx=(0, 22))
+
+        fam_col = ctk.CTkFrame(verdict, fg_color="transparent")
+        fam_col.grid(row=0, column=2, sticky="ew", padx=(0, 18), pady=10)
+        ctk.CTkLabel(fam_col, text="FAMILY / ROLE", font=self._cap, text_color=UI["muted"], anchor="w").pack(fill="x")
+        self.family_value = ctk.CTkLabel(fam_col, text="No indicator scanned yet", font=ctk.CTkFont(family="Segoe UI", size=17, weight="bold"),
+                                         text_color=UI["text"], anchor="w", justify="left", wraplength=640)
+        self.family_value.pack(fill="x")
+        self.reasons = ctk.CTkLabel(fam_col, text="", font=self._small, text_color=UI["muted"], anchor="w",
+                                    justify="left", wraplength=640)
+        self.reasons.pack(fill="x", pady=(2, 0))
+
+        # spacer row 2 unused (keeps weights readable)
+        # ── middle: summary + action | sources
+        mid = ctk.CTkFrame(self, fg_color="transparent")
+        mid.grid(row=3, column=0, sticky="nsew", padx=18, pady=0)
+        mid.grid_columnconfigure(0, weight=3, uniform="mid")
+        mid.grid_columnconfigure(1, weight=2, uniform="mid")
+        mid.grid_rowconfigure(0, weight=3)
+        mid.grid_rowconfigure(1, weight=2)
+
+        sum_panel = self._panel(mid)
+        sum_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
+        self._caption(sum_panel, "AI ANALYST SUMMARY")
+        self.summary_box = self._textbox(sum_panel, self._body, wrap="word", bg=UI["panel"], border=0)
+        self.summary_box.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        act_panel = self._panel(mid)
+        act_panel.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
+        act_panel.grid_columnconfigure(1, weight=1)
+        act_panel.grid_rowconfigure(1, weight=1)
+        self.action_bar = ctk.CTkFrame(act_panel, width=4, corner_radius=2, fg_color=UI["border"])
+        self.action_bar.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(8, 0), pady=10)
+        ctk.CTkLabel(act_panel, text="RECOMMENDED ACTION", font=self._cap, text_color=UI["muted"], anchor="w").grid(
+            row=0, column=1, sticky="ew", padx=12, pady=(10, 2))
+        self.action_box = self._textbox(act_panel, self._body, wrap="word", bg=UI["panel"], border=0)
+        self.action_box.grid(row=1, column=1, sticky="nsew", padx=(4, 8), pady=(0, 8))
+
+        src_panel = self._panel(mid)
+        src_panel.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(8, 0), pady=(0, 8))
+        head = ctk.CTkFrame(src_panel, fg_color="transparent")
+        head.pack(fill="x", padx=14, pady=(10, 0))
+        ctk.CTkLabel(head, text="SOURCES", font=self._cap, text_color=UI["muted"]).pack(side="left")
+        ctk.CTkLabel(head, text="click a source for details  ·  'copy' rows also copy", font=self._small,
+                     text_color=UI["muted"]).pack(side="right")
+        legend = ctk.CTkFrame(src_panel, fg_color="transparent")
+        legend.pack(fill="x", padx=14, pady=(2, 4))
+        for state, label in (("ok", "found"), ("miss", "not found"), ("error", "error")):
+            ctk.CTkLabel(legend, text="●", font=self._small, text_color=LIGHT[state][0]).pack(side="left")
+            ctk.CTkLabel(legend, text=f" {label}   ", font=self._small, text_color=UI["muted"]).pack(side="left")
+        self.sources_list = ctk.CTkScrollableFrame(src_panel, fg_color=UI["panel"], corner_radius=0)
+        self.sources_list.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+        self.sources_empty = ctk.CTkLabel(self.sources_list, text="Results show up here after a hunt.",
+                                          font=self._sans, text_color=UI["muted"])
+        self.sources_empty.pack(pady=20)
+
+        # ── bottom tabs
+        self.tabs = ctk.CTkTabview(
+            self, fg_color=UI["panel"], segmented_button_fg_color=UI["bg"],
+            segmented_button_selected_color=UI["select"], segmented_button_selected_hover_color=UI["select"],
+            segmented_button_unselected_color=UI["bg"], segmented_button_unselected_hover_color=UI["panel_hi"],
+            text_color=UI["text"], border_width=1, border_color=UI["border"], corner_radius=10, height=200,
         )
-        self.rescan_btn.pack(side="left")
+        self.tabs.grid(row=4, column=0, sticky="nsew", padx=18, pady=(0, 6))
+        t_src = self.tabs.add("Source details")
+        t_ioc = self.tabs.add("Related IOCs")
+        t_log = self.tabs.add("Log")
 
-        cards = ctk.CTkFrame(self, fg_color="transparent")
-        cards.pack(fill="x", padx=12, pady=(4, 2))
-        for col in range(3):
-            cards.grid_columnconfigure(col, weight=1, uniform="cards")
+        src_bar = ctk.CTkFrame(t_src, fg_color="transparent")
+        src_bar.pack(fill="x", pady=(0, 4))
+        self.details_title = ctk.CTkLabel(src_bar, text="All sources", font=self._sans_bold, text_color=UI["text"])
+        self.details_title.pack(side="left")
+        self.all_btn = self._ghost_btn(src_bar, "Show all sources", self._show_all, width=130, height=26)
+        self.all_btn.pack(side="right")
+        self.sources_box = self._textbox(t_src, self._mono, wrap="word")
+        self.sources_box.pack(fill="both", expand=True)
 
-        self.score_value, self.score_card = self._make_card(cards, "SCORE", "—", card_font, self._cap_font)
-        self.band_value, self.band_card = self._make_card(cards, "BAND", "—", card_font, self._cap_font)
-        self.family_value, self.family_card = self._make_card(cards, "FAMILY", "—", card_font, self._cap_font)
-        self.score_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self.band_card.grid(row=0, column=1, sticky="nsew", padx=6)
-        self.family_card.grid(row=0, column=2, sticky="nsew", padx=(6, 0))
+        ioc_bar = ctk.CTkFrame(t_ioc, fg_color="transparent")
+        ioc_bar.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(ioc_bar, text="Defanged, deduplicated, most-corroborated first", font=self._small,
+                     text_color=UI["muted"]).pack(side="left")
+        self._ghost_btn(ioc_bar, "Copy IOCs", self._copy_iocs, width=96, height=26).pack(side="right")
+        self.iocs_box = self._textbox(t_ioc, self._mono, wrap="none")
+        self.iocs_box.pack(fill="both", expand=True)
 
-        self.reasons = ctk.CTkLabel(self, text="", anchor="w", font=self._cap_font, text_color=UI["muted"])
-        self.reasons.pack(fill="x", padx=16, pady=(2, 6))
+        self.log_box = self._textbox(t_log, ctk.CTkFont(family="Consolas", size=12), wrap="word", fg=UI["muted"])
+        self.log_box.pack(fill="both", expand=True)
 
-        # Split: SUMMARY | RELATED IOCs
-        split = ctk.CTkFrame(self, fg_color="transparent")
-        split.pack(fill="both", expand=True, padx=12, pady=4)
-        split.grid_columnconfigure(0, weight=1, uniform="split")
-        split.grid_columnconfigure(1, weight=1, uniform="split")
-        split.grid_rowconfigure(0, weight=1)
-
-        self.summary_box = self._labeled_text(split, "SUMMARY", mono)
-        self.iocs_box = self._labeled_text(split, "RELATED IOCs", mono)
-        self.summary_box.master.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self.iocs_box.master.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-
-        action_wrap = ctk.CTkFrame(self, fg_color="transparent")
-        action_wrap.pack(fill="x", padx=12, pady=4)
-        action_wrap.grid_columnconfigure(0, weight=1)
-        action_wrap.grid_rowconfigure(1, weight=1)
-        ctk.CTkLabel(
-            action_wrap, text="RECOMMENDED ACTION", font=self._cap_font, text_color=UI["muted"], anchor="w"
-        ).grid(row=0, column=0, sticky="w", pady=(0, 2))
-        self.action_box = ctk.CTkTextbox(
-            action_wrap,
-            wrap="word",
-            font=mono,
-            height=90,
-            fg_color=UI["panel"],
-            border_color=UI["border"],
-            border_width=1,
-            text_color=UI["text"],
-        )
-        self.action_box.grid(row=1, column=0, sticky="ew")
-        self.action_box.configure(state="disabled")
-
-        # Traffic-light sources
-        sources = ctk.CTkFrame(self, fg_color="transparent")
-        sources.pack(fill="x", padx=12, pady=(6, 4))
-        head = ctk.CTkFrame(sources, fg_color="transparent")
-        head.pack(fill="x")
-        ctk.CTkLabel(head, text="SOURCES", font=self._cap_font, text_color=UI["muted"], anchor="w").pack(
-            side="left"
-        )
-        ctk.CTkLabel(
-            head,
-            text="green = found   ·   yellow = not found   ·   red = error",
-            font=self._cap_font,
-            text_color=UI["muted"],
-            anchor="e",
-        ).pack(side="right")
-        self.lights_row = ctk.CTkFrame(sources, fg_color="transparent")
-        self.lights_row.pack(fill="x", pady=(6, 4))
-
-        self.sources_box = ctk.CTkTextbox(
-            sources,
-            wrap="word",
-            font=mono,
-            height=120,
-            fg_color=UI["panel"],
-            border_color=UI["border"],
-            border_width=1,
-            text_color=UI["text"],
-        )
-        self.sources_box.pack(fill="x")
-        self.sources_box.configure(state="disabled")
-
-        log_wrap = ctk.CTkFrame(self, fg_color="transparent")
-        log_wrap.pack(fill="x", padx=12, pady=(4, 0))
-        ctk.CTkLabel(log_wrap, text="LOG", font=self._cap_font, text_color=UI["muted"], anchor="w").pack(
-            anchor="w"
-        )
-        self.log_box = ctk.CTkTextbox(
-            log_wrap,
-            wrap="word",
-            font=mono,
-            height=100,
-            fg_color=UI["panel"],
-            border_color=UI["border"],
-            border_width=1,
-            text_color=UI["muted"],
-        )
-        self.log_box.pack(fill="x")
-        self.log_box.configure(state="disabled")
-
+        # ── footer
         foot = ctk.CTkFrame(self, fg_color="transparent")
-        foot.pack(fill="x", padx=12, pady=(6, 14))
-        self.status = ctk.CTkLabel(foot, text="Loading keys...", anchor="w", text_color=UI["muted"])
+        foot.grid(row=5, column=0, sticky="ew", padx=18, pady=(2, 12))
+        self.status = ctk.CTkLabel(foot, text="Loading keys...", anchor="w", font=self._sans, text_color=UI["muted"])
         self.status.pack(side="left", fill="x", expand=True)
-        self.open_btn = ctk.CTkButton(
-            foot,
-            text="Open report",
-            width=120,
-            command=self._open_report,
-            state="disabled",
-            fg_color=UI["panel_hi"],
-            hover_color=UI["border"],
-            text_color=UI["text"],
-            border_width=1,
-            border_color=UI["border"],
-        )
+        self.open_btn = self._ghost_btn(foot, "Open report", self._open_report, width=120, height=30)
+        self.open_btn.configure(state="disabled")
         self.open_btn.pack(side="right")
 
         self.entry.focus_set()
 
-    def _make_card(self, parent, title: str, value: str, value_font, cap_font):
-        card = ctk.CTkFrame(
-            parent,
-            corner_radius=10,
-            fg_color=BAND_COLORS["UNKNOWN"][0],
-            border_width=1,
-            border_color=UI["border"],
-        )
-        ctk.CTkLabel(card, text=title, font=cap_font, text_color=UI["muted"], anchor="w").pack(
-            fill="x", padx=12, pady=(10, 0)
-        )
-        label = ctk.CTkLabel(
-            card,
-            text=value,
-            font=value_font,
-            text_color=BAND_COLORS["UNKNOWN"][1],
-            anchor="w",
-            wraplength=300,
-            justify="left",
-        )
-        label.pack(fill="x", padx=12, pady=(2, 12))
-        return label, card
+    def _panel(self, parent) -> ctk.CTkFrame:
+        return ctk.CTkFrame(parent, fg_color=UI["panel"], corner_radius=10, border_width=1, border_color=UI["border"])
 
-    def _labeled_text(self, parent, title: str, font) -> ctk.CTkTextbox:
-        frame = ctk.CTkFrame(parent, fg_color="transparent")
-        frame.grid_rowconfigure(1, weight=1)
-        frame.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(frame, text=title, font=ctk.CTkFont(size=11), text_color=UI["muted"], anchor="w").grid(
-            row=0, column=0, sticky="w", pady=(0, 2)
+    def _caption(self, parent, text: str) -> None:
+        ctk.CTkLabel(parent, text=text, font=self._cap, text_color=UI["muted"], anchor="w").pack(
+            fill="x", padx=14, pady=(10, 2))
+
+    def _ghost_btn(self, parent, text: str, command, width: int, height: int) -> ctk.CTkButton:
+        return ctk.CTkButton(
+            parent, text=text, width=width, height=height, command=command, fg_color=UI["panel_hi"],
+            hover_color=UI["border"], text_color=UI["text"], border_width=1, border_color=UI["border"], font=self._sans,
         )
-        box = ctk.CTkTextbox(
-            frame,
-            wrap="word",
-            font=font,
-            fg_color=UI["panel"],
-            border_color=UI["border"],
-            border_width=1,
-            text_color=UI["text"],
-        )
-        box.grid(row=1, column=0, sticky="nsew")
+
+    def _textbox(self, parent, font, wrap: str, bg: str | None = None, border: int = 1, fg: str | None = None):
+        box = ctk.CTkTextbox(parent, wrap=wrap, font=font, fg_color=bg or UI["bg"], border_color=UI["border"],
+                             border_width=border, text_color=fg or UI["text"])
         box.configure(state="disabled")
         return box
+
+    # ------------------------------------------------------------ helpers
 
     def _write_box(self, box: ctk.CTkTextbox, text: str) -> None:
         box.configure(state="normal")
@@ -371,75 +502,179 @@ class PhantomApp(ctk.CTk):
             line = line[:177] + "..."
         self.status.configure(text=line or "Ready")
 
-    def _paint_cards(self, band: str, score, family: str) -> None:
+    def _clipboard(self, text: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update_idletasks()
+
+    def _paint_verdict(self, band: str, score, family: str, role: str = "") -> None:
         key = (band or "UNKNOWN").upper()
         if key not in BAND_COLORS:
             key = "UNKNOWN"
         bg, fg = BAND_COLORS[key]
-        score_text = f"{score}/100" if score is not None else "—"
-        family_text = family.strip() if family else "unknown"
-        for card in (self.score_card, self.band_card, self.family_card):
-            card.configure(fg_color=bg)
-        self.score_value.configure(text=score_text, text_color=fg)
-        self.band_value.configure(text=key, text_color=fg)
-        self.family_value.configure(text=family_text, text_color=fg)
+        self.score_value.configure(text=str(score) if score is not None else "—",
+                                   text_color=fg if score is not None else UI["text"])
+        self.score_max.configure(text="/100" if score is not None else "")
+        self.band_badge.configure(text=f"  {key}  ", fg_color=bg, text_color=fg)
+        text = family.strip() if family else "unknown"
+        if role and role.lower() not in text.lower():
+            text = f"{text}  ·  {role}"
+        self.family_value.configure(text=text)
+        self.action_bar.configure(fg_color=fg if key != "UNKNOWN" else UI["border"])
 
-    def _clear_lights(self) -> None:
-        for child in self.lights_row.winfo_children():
+    # ------------------------------------------------------------ sources list
+
+    def _clear_sources(self) -> None:
+        for child in self.sources_list.winfo_children():
             child.destroy()
-        self._light_btns.clear()
-        self._source_results = []
+        self._rows.clear()
+        self._source_results = {}
         self._source_blocks = {}
+        self._selected = None
+        self._all_sources_text = ""
+        self.sources_empty = ctk.CTkLabel(self.sources_list, text="Results show up here after a hunt.",
+                                          font=self._sans, text_color=UI["muted"])
+        self.sources_empty.pack(pady=20)
 
-    def _paint_lights(self, results: list[dict], blocks: list[str]) -> None:
-        self._clear_lights()
-        self._source_results = list(results)
+    def _paint_sources(self, results: list[dict], blocks: list[str]) -> None:
+        self._clear_sources()
+        self.sources_empty.destroy()
         for r, block in zip(results, blocks):
             name = str(r.get("source") or "source")
+            if name in self._rows:  # same source twice (e.g. two OTX sections)
+                name = f"{name} ({sum(1 for n in self._rows if n.startswith(name)) + 1})"
+            self._source_results[name] = r
             self._source_blocks[name] = block
-            state = _source_state(r)
-            bg, fg, label = LIGHT[state]
-            btn = ctk.CTkButton(
-                self.lights_row,
-                text=f"  {name}  ·  {label}  ",
-                width=1,
-                height=32,
-                corner_radius=16,
-                fg_color=bg,
-                hover_color=bg,
-                text_color=fg,
-                border_width=1,
-                border_color=UI["border"],
-                font=self._cap_font,
-                command=lambda n=name: self._show_source(n),
-            )
-            btn.pack(side="left", padx=(0, 6), pady=2)
-            self._light_btns[name] = btn
+            self._add_row(name, r)
 
-    def _show_source(self, name: str) -> None:
+    def _add_row(self, name: str, r: dict) -> None:
+        state = _source_state(r)
+        dot_color, metric_color = LIGHT[state]
+        base_name = str(r.get("source") or name)
+        copyable = base_name in COPYABLE and bool(copy_snippet(r, self.last_value or ""))
+
+        row = ctk.CTkFrame(self.sources_list, fg_color="transparent", corner_radius=6, height=36)
+        row.pack(fill="x", pady=1)
+        row.grid_columnconfigure(1, weight=1)
+        dot = ctk.CTkLabel(row, text="●", font=self._sans, text_color=dot_color, width=16)
+        dot.grid(row=0, column=0, padx=(8, 6), pady=6)
+        lbl = ctk.CTkLabel(row, text=name, font=self._sans, text_color=UI["text"], anchor="w")
+        lbl.grid(row=0, column=1, sticky="ew")
+        metric = ctk.CTkLabel(row, text=source_metric(r), font=self._mono_bold if state == "ok" else self._mono,
+                              text_color=metric_color, anchor="e")
+        metric.grid(row=0, column=2, sticky="e", padx=(6, 6))
+        icon = ctk.CTkLabel(row, text="copy" if copyable else "", font=self._small, text_color=UI["accent_dim"], width=48)
+        icon.grid(row=0, column=3, padx=(0, 8))
+
+        self._rows[name] = {"frame": row, "icon": icon, "copyable": copyable}
+        for w in (row, dot, lbl, metric, icon):
+            w.bind("<Button-1>", lambda _e, n=name: self._on_source_click(n))
+            w.bind("<Enter>", lambda _e, n=name: self._hover(n, True))
+            w.bind("<Leave>", lambda _e, n=name: self._hover(n, False))
+            try:
+                w.configure(cursor="hand2")
+            except Exception:
+                pass
+
+    def _hover(self, name: str, inside: bool) -> None:
+        row = self._rows.get(name)
+        if not row or name == self._selected:
+            return
+        row["frame"].configure(fg_color=UI["panel_hi"] if inside else "transparent")
+
+    def _select(self, name: str | None) -> None:
+        for n, row in self._rows.items():
+            row["frame"].configure(fg_color=UI["select"] if n == name else "transparent")
+        self._selected = name
+
+    def _on_source_click(self, name: str) -> None:
+        self._select(name)
         block = self._source_blocks.get(name) or f"## {name}\n(no details)"
+        self.details_title.configure(text=name)
         self._write_box(self.sources_box, block)
+        self.tabs.set("Source details")
+        row = self._rows.get(name) or {}
+        if not row.get("copyable"):
+            return
+        snippet = copy_snippet(self._source_results.get(name) or {}, self.last_value or "")
+        if not snippet:
+            return
+        self._clipboard(snippet)
+        first = snippet.splitlines()[0] if "\n" not in snippet else f"{name} table ({len(snippet.splitlines()) - 2} rows)"
+        self._set_status(f"Copied: {first}")
+        icon = row["icon"]
+        icon.configure(text="copied", text_color=LIGHT["ok"][0])
+        self.after(1500, lambda: icon.winfo_exists() and icon.configure(text="copy", text_color=UI["accent_dim"]))
 
-    def _show_all_sources(self, header: str, gap: str, blocks: list[str]) -> None:
-        parts = [header, gap, "\n\n".join(blocks)]
-        self._write_box(self.sources_box, "\n\n".join(p for p in parts if p))
+    def _show_all(self) -> None:
+        self._select(None)
+        self.details_title.configure(text="All sources")
+        self._write_box(self.sources_box, self._all_sources_text)
+
+    # ------------------------------------------------------------ actions
 
     def _clear_result(self) -> None:
-        self._paint_cards("UNKNOWN", None, "—")
+        self._paint_verdict("UNKNOWN", None, "—")
         self.reasons.configure(text="")
         self._write_box(self.summary_box, "")
         self._write_box(self.action_box, "")
         self._write_box(self.iocs_box, "")
         self._write_box(self.sources_box, "")
-        self._clear_lights()
+        self.details_title.configure(text="All sources")
+        self._clear_sources()
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
-        self.hunt_btn.configure(state="disabled" if busy else "normal")
-        self.entry.configure(state="disabled" if busy else "normal")
-        self.skip_cache.configure(state="disabled" if busy else "normal")
-        can_rescan = (not busy) and bool(self.last_value) and self.cfg is not None
+        state = "disabled" if busy else "normal"
+        ready = (not busy) and self.cfg is not None
+        self.hunt_btn.configure(state="normal" if ready else "disabled")
+        self.paste_btn.configure(state=state)
+        self.entry.configure(state=state)
+        self.skip_cache.configure(state=state)
+        self.keys_btn.configure(state=state)
+        can_rescan = ready and bool(self.last_value)
         self.rescan_btn.configure(state="normal" if can_rescan else "disabled")
+        if busy:
+            self.progress.start()
+        else:
+            self.progress.stop()
+            self.progress.set(0)
+
+    def _paste_and_hunt(self) -> None:
+        if self.busy:
+            return
+        try:
+            clip = self.clipboard_get().strip()
+        except Exception:
+            self._set_status("Clipboard is empty")
+            return
+        if not clip:
+            self._set_status("Clipboard is empty")
+            return
+        self.entry.delete(0, "end")
+        self.entry.insert(0, clip.splitlines()[0].strip())
+        self._hunt()
+
+    def _copy_iocs(self) -> None:
+        text = self.iocs_box.get("1.0", "end").strip()
+        if not text or text.startswith("none beyond"):
+            self._set_status("No related IOCs to copy")
+            return
+        self._clipboard(text)
+        self._set_status(f"Copied {len(text.splitlines())} IOC lines")
+
+    # ------------------------------------------------------------ keys / boot
+
+    def _start_boot(self) -> None:
+        if self.booting:
+            return
+        self.booting = True
+        self.cfg = None
+        self.hunt_btn.configure(state="disabled")
+        self.rescan_btn.configure(state="disabled")
+        self.progress.start()
+        self._set_status("Loading keys...")
+        threading.Thread(target=self._boot, daemon=True).start()
 
     def _boot(self) -> None:
         try:
@@ -449,8 +684,30 @@ class PhantomApp(ctk.CTk):
             except Exception as exc:
                 LOG.warning("API check skipped: %s", exc)
             self.result_q.put(("boot_ok", cfg))
+        except PCloudCredentialsNeeded as exc:
+            self.result_q.put(("boot_creds", exc))
         except Exception as exc:
             self.result_q.put(("boot_err", str(exc)))
+
+    def _open_pcloud_dialog(self, message: str = "") -> None:
+        if self.busy:
+            return
+        if self._dialog is not None and self._dialog.winfo_exists():
+            self._dialog.lift()
+            return
+        code, _pwd = get_pcloud_credentials()
+        msg = message or ("Replace the stored link / password. Keys reload right after." if code
+                          else "Keys are loaded from a password-protected pCloud link. Enter it once.")
+        self._dialog = PCloudDialog(self, msg, self._save_pcloud, prefill_code=code)
+
+    def _save_pcloud(self, code: str, password: str) -> None:
+        if not save_pcloud_credentials(code, password):
+            os.environ["IOC_PCLOUD_CODE"] = code  # this run only
+            os.environ["IOC_PCLOUD_PASSWORD"] = password
+            self._append_log("[!] Credential Manager unavailable - pCloud link kept for this session only")
+        self._start_boot()
+
+    # ------------------------------------------------------------ lookup
 
     def _start_lookup(self, value: str, kind: str, fresh: bool) -> None:
         self.last_value = value
@@ -459,7 +716,8 @@ class PhantomApp(ctk.CTk):
         self.open_btn.configure(state="disabled")
         self.report_path = None
         self._clear_result()
-        self._paint_cards("UNKNOWN", None, "querying...")
+        self._paint_verdict("UNKNOWN", None, "Querying intel sources...")
+        self.reasons.configure(text=f"{kind}: {value}")
         self._set_status(f"{'Rescanning' if fresh else 'Querying'} sources for {kind}: {value}")
         threading.Thread(target=self._run_lookup, args=(value, kind, fresh), daemon=True).start()
 
@@ -479,25 +737,18 @@ class PhantomApp(ctk.CTk):
             raw = raw[1:].strip()
         kind, value = classify_input(raw)
         if kind is None:
-            self._paint_cards("UNKNOWN", None, "—")
+            self._clear_result()
+            self._paint_verdict("UNKNOWN", None, "Invalid input")
             self._write_box(self.summary_box, value or "invalid input")
-            self._write_box(self.action_box, "")
-            self._write_box(self.iocs_box, "")
-            self._clear_lights()
-            self._write_box(self.sources_box, "")
             self._set_status(value or "invalid input")
             return
         self._start_lookup(value, kind, fresh)
 
     def _rescan(self) -> None:
-        if self.busy or not self.last_value or not self.last_kind:
-            return
-        if self.cfg is None:
-            self._set_status("Still loading keys...")
+        if self.busy or not self.last_value or not self.last_kind or self.cfg is None:
             return
         self.entry.delete(0, "end")
         self.entry.insert(0, self.last_value)
-        self.skip_cache.select()
         self._start_lookup(self.last_value, self.last_kind, True)
 
     def _run_lookup(self, value: str, kind: str, fresh: bool) -> None:
@@ -509,38 +760,33 @@ class PhantomApp(ctk.CTk):
             self.result_q.put(("lookup_err", f"{exc}\n{traceback.format_exc()}"))
 
     def _apply_lookup(self, result: dict) -> None:
-        band = str(result.get("band") or "UNKNOWN")
-        family = str(result.get("family") or "")
-        self._paint_cards(band, result.get("score"), family)
+        self._paint_verdict(str(result.get("band") or "UNKNOWN"), result.get("score"),
+                            str(result.get("family") or ""), str(result.get("role") or ""))
         reasons = result.get("reasons") or []
-        role = str(result.get("role") or "")
-        extra = []
-        if role:
-            extra.append(f"Role: {role}")
-        if reasons:
-            extra.append(" · ".join(str(r) for r in reasons))
-        self.reasons.configure(text="  ".join(extra))
+        self.reasons.configure(text="  ·  ".join(str(r) for r in reasons) if reasons else "No detections reported")
 
-        summary = _strip_heading(
-            str(result.get("summary") or ""),
-            ("SUMMARY (LLM unavailable - raw source notes)", "SUMMARY"),
-        )
+        summary = _strip_heading(str(result.get("summary") or ""),
+                                 ("SUMMARY (LLM unavailable - raw source notes)", "SUMMARY"))
         action = _strip_heading(str(result.get("action") or ""), ("RECOMMENDED ACTION",))
         iocs = _strip_ioc_label(str(result.get("iocs") or "")) or "none beyond the queried indicator"
         self._write_box(self.summary_box, summary)
         self._write_box(self.action_box, action)
         self._write_box(self.iocs_box, iocs)
+        n_iocs = 0 if iocs.startswith("none beyond") else len([l for l in iocs.splitlines() if l.strip()])
+        try:
+            self.tabs._segmented_button._buttons_dict["Related IOCs"].configure(
+                text=f"Related IOCs ({n_iocs})" if n_iocs else "Related IOCs")
+        except Exception:
+            pass
 
         results = list(result.get("results") or [])
         blocks = list(result.get("blocks") or [])
         if len(blocks) < len(results):
-            blocks = blocks + [f"## {r.get('source')}" for r in results[len(blocks) :]]
-        self._paint_lights(results, blocks)
-        self._show_all_sources(
-            str(result.get("header") or ""),
-            str(result.get("gap") or ""),
-            blocks,
-        )
+            blocks = blocks + [f"## {r.get('source')}" for r in results[len(blocks):]]
+        self._paint_sources(results, blocks)
+        parts = [str(result.get("header") or ""), str(result.get("gap") or ""), "\n\n".join(blocks)]
+        self._all_sources_text = "\n\n".join(p for p in parts if p)
+        self._show_all()
 
         path = result.get("report_path")
         self.report_path = Path(path) if path else None
@@ -560,9 +806,11 @@ class PhantomApp(ctk.CTk):
             if sys.platform == "win32":
                 os.startfile(str(self.report_path))  # type: ignore[attr-defined]
             else:
-                os.system(f'xdg-open "{self.report_path}"')
+                subprocess.Popen(["xdg-open", str(self.report_path)])
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"Could not open report:\n{exc}")
+
+    # ------------------------------------------------------------ queue pump
 
     def _poll(self) -> None:
         try:
@@ -575,10 +823,23 @@ class PhantomApp(ctk.CTk):
         try:
             while True:
                 kind, payload = self.result_q.get_nowait()
+                if kind in ("boot_ok", "boot_creds", "boot_err"):
+                    self.booting = False
+                    self.progress.stop()
+                    self.progress.set(0)
                 if kind == "boot_ok":
                     self.cfg = payload if isinstance(payload, dict) else None
-                    self.hunt_btn.configure(state="normal")
+                    self._set_busy(False)
                     self._set_status("Ready — paste an indicator and click Hunt")
+                elif kind == "boot_creds":
+                    exc = payload
+                    msg = getattr(exc, "message", str(exc))
+                    if getattr(exc, "reason", "") == "rejected":
+                        msg = f"pCloud did not accept the stored link / password.\n{msg}"
+                    else:
+                        msg = "Keys are loaded from a password-protected pCloud link. Enter it once."
+                    self._set_status("Waiting for pCloud link — click Keys")
+                    self._open_pcloud_dialog(msg)
                 elif kind == "boot_err":
                     self._set_status(str(payload))
                     self._append_log(str(payload))
@@ -588,12 +849,9 @@ class PhantomApp(ctk.CTk):
                         self._apply_lookup(payload)
                     self._set_busy(False)
                 elif kind == "lookup_err":
-                    self._paint_cards("UNKNOWN", None, "—")
+                    self._paint_verdict("UNKNOWN", None, "Lookup failed")
                     self._write_box(self.summary_box, str(payload))
-                    self._write_box(self.action_box, "")
-                    self._write_box(self.iocs_box, "")
-                    self._clear_lights()
-                    self._set_status("Lookup failed — see log")
+                    self._set_status("Lookup failed — see Log tab")
                     self._set_busy(False)
         except queue.Empty:
             pass
