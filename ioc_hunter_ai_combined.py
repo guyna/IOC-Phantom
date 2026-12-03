@@ -902,7 +902,7 @@ def query_bazaar(file_hash: str, auth_key: str = "") -> dict:
         "lines": [],
         "links": [f"https://bazaar.abuse.ch/browse.php?search={file_hash}"],
     }
-    headers = {"User-Agent": "ioc-hunter-ai-combined/9.5"}
+    headers = {"User-Agent": f"ioc-hunter-ai-combined/{APP_VERSION}"}
     if auth_key:
         headers["Auth-Key"] = auth_key
     else:
