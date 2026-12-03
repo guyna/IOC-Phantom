@@ -20,11 +20,10 @@ if not exist dist\IOC_Phantom.exe (
 )
 
 copy /Y dist\IOC_Phantom.exe IOC_Phantom.exe >nul
-if not exist config.json if exist config.example.json copy /Y config.example.json config.json >nul
 
 echo.
 echo [+] Ready: IOC_Phantom.exe
 echo     First run asks for the pCloud link + password (saved in Windows Credential Manager).
-echo     Optional fallback: config.json next to the EXE.
+echo     Or: copy config.example.json to config.json and fill in your keys (see CONFIG.md).
 echo     Reports go to reports\
 endlocal
