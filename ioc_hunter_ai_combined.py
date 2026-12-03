@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""IOC Phantom — SOC lookup for hashes and IPv4 across intel sources, with an AI summary."""
+"""IOC Phantom — SOC lookup for hashes and IPs across intel sources, with an AI summary."""
 
 from __future__ import annotations
 
 APP_NAME = "IOC Phantom"
-APP_VERSION = "10.0"
+APP_VERSION = "10.1"
 
 import base64
 import ipaddress
@@ -449,10 +449,27 @@ def url_host(url: str) -> str:
     return host.split(":")[0].lower().rstrip(".")
 
 
+def parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse a bare IP, IPv4:port, or [IPv6]/port. Returns None when it is not an IP."""
+    text = value.strip()
+    candidates = [text]
+    if text.startswith("[") and "]" in text:
+        candidates.insert(0, text[1:text.index("]")])
+    elif re.match(r"^[\d.]+:\d+$", text):
+        candidates.insert(0, text.split(":", 1)[0])
+    for cand in candidates:
+        try:
+            return ipaddress.ip_address(cand)
+        except ValueError:
+            continue
+    return None
+
+
 def internal_reason(host: str) -> str:
     """Why a host must not be sent to external intel, or '' if it is fine."""
-    if IPV4_RE.match(host):
-        return "" if ipaddress.ip_address(host).is_global else "private/loopback/reserved IP"
+    addr = parse_ip(host)
+    if addr is not None:
+        return "" if addr.is_global else "private/loopback/reserved IP"
     tld = host.rsplit(".", 1)[-1]
     if tld in INTERNAL_TLDS:
         return f"internal TLD .{tld}"
@@ -464,33 +481,45 @@ def classify_input(raw: str) -> tuple[str | None, str]:
     t = refang(raw)
     if not t:
         return None, ""
-    ip_only = t.split(":")[0] if re.match(r"^[\d.]+:\d+$", t) else t
-    if IPV4_RE.match(ip_only):
-        why = internal_reason(ip_only)
+    addr = parse_ip(t)
+    if addr is not None:
+        ip_text = str(addr)
+        why = internal_reason(ip_text)
         if why:
-            return None, f"{ip_only} is not a public IP ({why}). External intel has nothing on it - not sent."
-        return "ip", ip_only
+            return None, f"{ip_text} is not a public IP ({why}). External intel has nothing on it - not sent."
+        return "ip", ip_text
     h = normalize_hash(t)
     if HASH_RE.match(h):
         return "hash", h
     if re.match(r"^https?://", t, flags=re.I) or (
-        "/" in t and DOMAIN_RE.match(t.split("/")[0].lower())
+        "/" in t and (DOMAIN_RE.match(t.split("/")[0].lower()) or t.split("/")[0].startswith("["))
     ):
         url = t if re.match(r"^https?://", t, flags=re.I) else "http://" + t
         host = url_host(url)
-        if not host or not (IPV4_RE.match(host) or DOMAIN_RE.match(host)):
+        host_ok = bool(host) and (parse_ip(host) is not None or DOMAIN_RE.match(host))
+        if not host_ok:
             return None, f"cannot read the host in URL: {t}"
         why = internal_reason(host)
         if why:
             return None, f"URL host {host} is internal ({why}) - not sent."
         return "url", url
+    # host:port from firewall / proxy logs → treat as the host
+    if ":" in t and "/" not in t and not t.startswith("["):
+        host_part, _, port_part = t.rpartition(":")
+        if port_part.isdigit():
+            d = host_part.lower().rstrip(".")
+            if DOMAIN_RE.match(d) and d.rsplit(".", 1)[-1] not in NOT_TLDS:
+                why = internal_reason(d)
+                if why:
+                    return None, f"{d} is an internal name ({why}) - not sent."
+                return "domain", d
     d = t.lower().rstrip(".")
     if DOMAIN_RE.match(d) and d.rsplit(".", 1)[-1] not in NOT_TLDS:
         why = internal_reason(d)
         if why:
             return None, f"{d} is an internal name ({why}) - not sent."
         return "domain", d
-    return None, "invalid input. Need MD5/SHA-1/SHA-256, IPv4, domain or URL (defanged is fine)."
+    return None, "invalid input. Need MD5/SHA-1/SHA-256, IPv4/IPv6, domain or URL (defanged is fine)."
 
 
 # ---------------------------------------------------------------- cache
@@ -501,6 +530,7 @@ _cache_lock = threading.Lock()
 
 
 _cache_ready = False
+_cache_con: sqlite3.Connection | None = None
 
 
 def _cache_init(con: sqlite3.Connection) -> None:
@@ -524,24 +554,24 @@ def _cache_init(con: sqlite3.Connection) -> None:
 
 
 def _cache_db() -> sqlite3.Connection:
-    """Caller holds _cache_lock."""
-    con = sqlite3.connect(CACHE_PATH, timeout=5)
-    if not _cache_ready:
-        _cache_init(con)
-    return con
+    """Caller holds _cache_lock. One shared connection for the process."""
+    global _cache_con
+    if _cache_con is None:
+        _cache_con = sqlite3.connect(CACHE_PATH, timeout=5, check_same_thread=False)
+        _cache_init(_cache_con)
+    elif not _cache_ready:
+        _cache_init(_cache_con)
+    return _cache_con
 
 
 def cache_get(source: str, kind: str, indicator: str) -> dict | None:
     try:
         with _cache_lock:
             con = _cache_db()
-            try:
-                row = con.execute(
-                    "SELECT found, saved, body FROM results WHERE source=? AND kind=? AND indicator=?",
-                    (source, kind, indicator.lower()),
-                ).fetchone()
-            finally:
-                con.close()
+            row = con.execute(
+                "SELECT found, saved, body FROM results WHERE source=? AND kind=? AND indicator=?",
+                (source, kind, indicator.lower()),
+            ).fetchone()
     except (sqlite3.Error, OSError) as exc:
         say(f"cache read skipped: {exc}", logging.DEBUG)
         return None
@@ -566,14 +596,11 @@ def cache_put(source: str, kind: str, indicator: str, result: dict) -> None:
         body = json.dumps({k: v for k, v in result.items() if k != "cached_age"})
         with _cache_lock:
             con = _cache_db()
-            try:
-                con.execute(
-                    "INSERT OR REPLACE INTO results VALUES (?,?,?,?,?,?)",
-                    (source, kind, indicator.lower(), int(bool(result.get("found"))), time.time(), body),
-                )
-                con.commit()
-            finally:
-                con.close()
+            con.execute(
+                "INSERT OR REPLACE INTO results VALUES (?,?,?,?,?,?)",
+                (source, kind, indicator.lower(), int(bool(result.get("found"))), time.time(), body),
+            )
+            con.commit()
     except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
         say(f"cache write skipped: {exc}", logging.DEBUG)
 
@@ -605,20 +632,25 @@ _vt_calls: deque = deque()
 
 def vt_get(url: str, **kwargs):
     """safe_get for VirusTotal: stays under 4 requests/min locally, and on a 429 (the
-    shared team key may be busy elsewhere) waits once and retries."""
+    shared team key may be busy elsewhere) waits once and retries.
+
+    Sleeps outside the lock so other VT callers can finish or queue without stalling
+    on someone else's wait (important: hash lookups already use 2 VT calls).
+    """
     for attempt in (1, 2):
-        with _vt_lock:
-            now = time.monotonic()
-            while _vt_calls and now - _vt_calls[0] >= 60:
-                _vt_calls.popleft()
-            if len(_vt_calls) >= VT_PER_MIN:
-                wait = 60 - (now - _vt_calls[0]) + 0.5
-                say(f"[*] VirusTotal rate limit (4/min) - waiting {int(wait)}s...")
-                time.sleep(wait)
+        while True:
+            wait = 0.0
+            with _vt_lock:
                 now = time.monotonic()
                 while _vt_calls and now - _vt_calls[0] >= 60:
                     _vt_calls.popleft()
-            _vt_calls.append(time.monotonic())
+                if len(_vt_calls) >= VT_PER_MIN:
+                    wait = 60 - (now - _vt_calls[0]) + 0.5
+                else:
+                    _vt_calls.append(now)
+                    break
+            say(f"[*] VirusTotal rate limit (4/min) - waiting {int(wait)}s...")
+            time.sleep(max(wait, 0.1))
         status, body, err = safe_get(url, **kwargs)
         if status != 429 or attempt == 2:
             if status == 429:
@@ -1151,7 +1183,8 @@ def query_vt_ip(ip: str, api_key: str) -> dict:
     suspicious = int(stats.get("suspicious") or 0)
     engines = sum(int(stats.get(k) or 0) for k in ("malicious", "suspicious", "undetected", "harmless", "timeout", "failure"))
     result["ok"] = True
-    result["found"] = True
+    # Context-only (0 detections) stays ok for the UI, but is not a malicious "found".
+    result["found"] = (malicious + suspicious) > 0
     result["malicious"] = malicious
     result["suspicious"] = suspicious
     result["engines"] = engines
@@ -1163,6 +1196,8 @@ def query_vt_ip(ip: str, api_key: str) -> dict:
         f"network: {attrs.get('network') or 'unknown'}",
         f"last analysis: {ts_to_str(attrs.get('last_analysis_date'))}",
     ]
+    if not result["found"]:
+        result["lines"].insert(0, "no malicious detections (context only)")
     return result
 
 
@@ -1182,9 +1217,11 @@ def query_abuseipdb(ip: str, api_key: str) -> dict:
         result["lines"].append(result["error"])
         return result
     data = (body or {}).get("data") or {} if isinstance(body, dict) else {}
+    score = int(data.get("abuseConfidenceScore") or 0)
+    reports = int(data.get("totalReports") or 0)
     result["ok"] = True
-    result["found"] = True
-    result["abuse_score"] = data.get("abuseConfidenceScore")
+    result["found"] = score > 0 or reports > 0
+    result["abuse_score"] = score
     result["lines"] = [
         f"confidence: {data.get('abuseConfidenceScore', 'n/a')}/100",
         f"reports: {data.get('totalReports', 0)}",
@@ -1193,6 +1230,8 @@ def query_abuseipdb(ip: str, api_key: str) -> dict:
         f"usage: {data.get('usageType') or 'unknown'}",
         f"domain: {data.get('domain') or 'none'}",
     ]
+    if not result["found"]:
+        result["lines"].insert(0, "no abuse reports (context only)")
     return result
 
 
@@ -1230,11 +1269,15 @@ def query_greynoise(ip: str, api_key: str) -> dict:
 
 
 def query_otx_ip(ip: str, api_key: str) -> dict:
-    return query_otx("IPv4", "ip", ip, api_key)
+    try:
+        section = "IPv6" if ipaddress.ip_address(ip).version == 6 else "IPv4"
+    except ValueError:
+        section = "IPv4"
+    return query_otx(section, "ip", ip, api_key)
 
 
 def query_otx(section: str, gui: str, value: str, api_key: str) -> dict:
-    """section: IPv4 | domain | url (OTX API path); gui: ip | domain | url (OTX web path)."""
+    """section: IPv4 | IPv6 | domain | url (OTX API path); gui: ip | domain | url (OTX web path)."""
     result = base_result("OTX", f"https://otx.alienvault.com/indicator/{gui}/{quote(value, safe='')}")
     if not api_key:
         result["error"] = "no OTX API key"
@@ -1547,10 +1590,11 @@ def query_threatfox(term: str, auth_key: str, kind: str) -> dict:
         result["ok"] = True
         result["lines"].append("ThreatFox hash search supports MD5 and SHA-256 only")
         return result
+    # Exact match for IP/domain/URL so fuzzy relatives cannot inflate the risk card.
     payload = (
         {"query": "search_hash", "hash": term}
         if kind == "hash"
-        else {"query": "search_ioc", "search_term": term, "exact_match": False}
+        else {"query": "search_ioc", "search_term": term, "exact_match": True}
     )
     status, body, err = safe_post(
         THREATFOX_URL,
@@ -1566,19 +1610,39 @@ def query_threatfox(term: str, auth_key: str, kind: str) -> dict:
         result["ok"] = True
         result["lines"].append(f"not found on ThreatFox ({data.get('query_status')})")
         return result
-    rows = data.get("data") or []
+    rows = [r for r in (data.get("data") or []) if isinstance(r, dict)]
     if not rows:
         result["ok"] = True
         result["lines"].append("not found on ThreatFox")
         return result
+    term_l = term.lower()
+    exact_rows = []
+    related: list[tuple[str, str]] = []
+    for row in rows:
+        ioc_val = str(row.get("ioc") or "").strip()
+        ioc_type = str(row.get("ioc_type") or "").lower()
+        ioc_cmp = ioc_val.lower()
+        if kind == "ip":
+            hit = ioc_cmp == term_l or ioc_cmp.startswith(term_l + ":")
+        else:
+            hit = ioc_cmp == term_l
+        if hit or kind == "hash":
+            exact_rows.append(row)
+        elif ioc_val:
+            related.append((threatfox_type(ioc_type, ioc_val), ioc_val))
     result["ok"] = True
+    if not exact_rows:
+        result["found"] = False
+        result["iocs"] = related[:15]
+        result["lines"].append("no exact ThreatFox match")
+        if related:
+            result["lines"].append(f"related (not scored): {len(related)}")
+        return result
     result["found"] = True
     confs = []
     malware = []
-    iocs: list[tuple[str, str]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
+    iocs: list[tuple[str, str]] = list(related)
+    for row in exact_rows:
         try:
             confs.append(int(row.get("confidence_level")))
         except (TypeError, ValueError):
@@ -1588,15 +1652,13 @@ def query_threatfox(term: str, auth_key: str, kind: str) -> dict:
             malware.append(name)
         ioc_val = str(row.get("ioc") or "").strip()
         ioc_type = str(row.get("ioc_type") or "").lower()
-        if ioc_val and ioc_val.lower().split(":")[0] != term.lower():
+        if ioc_val and ioc_val.lower().split(":")[0] != term_l:
             iocs.append((threatfox_type(ioc_type, ioc_val), ioc_val))
     result["max_confidence"] = max(confs) if confs else None
     result["iocs"] = iocs
     result["family"] = malware[0] if malware else ""
-    result["lines"].append(f"iocs: {len(rows)}")
-    for row in rows[:5]:
-        if not isinstance(row, dict):
-            continue
+    result["lines"].append(f"iocs: {len(exact_rows)}")
+    for row in exact_rows[:5]:
         result["lines"].append(
             "{ioc} | {mal} | {threat} | confidence {conf} | first seen {seen}".format(
                 ioc=clip(row.get("ioc"), 80),
@@ -1861,10 +1923,8 @@ def is_noise_domain(host: str) -> bool:
 
 
 def is_public_ip(value: str) -> bool:
-    try:
-        return ipaddress.ip_address(value.split(":")[0]).is_global
-    except ValueError:
-        return False
+    addr = parse_ip(value)
+    return bool(addr and addr.is_global)
 
 
 def vt_behaviour_iocs(data: dict) -> list[tuple[str, str]]:
@@ -1970,6 +2030,7 @@ def _vt_points(malicious: int, suspicious: int, kind: str) -> int:
     if kind == "ip":
         tiers = ((6, 80), (3, 55), (1, 30))
     else:
+        # hash, domain, and URL share the same engine-count tiers
         tiers = ((15, 90), (8, 75), (4, 55), (2, 35), (1, 20))
     for floor, points in tiers:
         if hits >= floor:
@@ -1983,6 +2044,9 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
     Each source maps to 0-100 points on its own scale. Taking the max means one
     strong source is enough (a ThreatFox or MalwareBazaar hit is never LOW), and
     the corroboration bonus rewards several sources agreeing.
+
+    Context-only hits (clean AbuseIPDB / IPinfo / Shodan) do not force LOW — without
+    malicious signals the band stays UNKNOWN.
     """
     by = {r.get("source"): r for r in results}
     vt = by.get("VirusTotal", {})
@@ -1997,52 +2061,56 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
     signals: list[tuple[int, str]] = []  # (points, reason)
     notes: list[str] = []
 
-    if vt.get("found") and vt.get("engines"):
+    def add_signal(pts: int, reason: str) -> None:
+        if pts >= 1:
+            signals.append((int(pts), reason))
+
+    if vt.get("engines"):
         mal = int(vt.get("malicious") or 0)
         sus = int(vt.get("suspicious") or 0)
-        pts = _vt_points(mal, sus, "hash" if kind == "hash" else "ip")
-        signals.append((pts, f"VT {mal}/{vt['engines']} engines"))
+        pts = _vt_points(mal, sus, kind if kind in {"hash", "ip"} else "hash")
+        add_signal(pts, f"VT {mal}/{vt['engines']} engines")
 
     if bazaar.get("found"):
-        signals.append((80, "listed on MalwareBazaar"))
+        add_signal(80, "listed on MalwareBazaar")
 
     if ha.get("found"):
         verdict = str(ha.get("verdict") or "").lower()
         ts = ha.get("threat_score")
         if verdict == "malicious":
-            signals.append((max(85, int(ts or 0)), "HA verdict malicious"))
+            add_signal(max(85, int(ts or 0)), "HA verdict malicious")
         elif verdict == "suspicious":
-            signals.append((max(55, int(ts or 0)), "HA verdict suspicious"))
+            add_signal(max(55, int(ts or 0)), "HA verdict suspicious")
         elif verdict == "whitelisted":
             notes.append("HA whitelisted")
         elif isinstance(ts, (int, float)):
-            signals.append((int(ts), f"HA threat_score {int(ts)}"))
+            add_signal(int(ts), f"HA threat_score {int(ts)}")
         mss = ha.get("max_sample_score")
         if isinstance(mss, (int, float)) and mss >= 50:
             pts = 60 if mss >= 70 else 35
-            signals.append((pts, f"HA: {ha.get('samples')} samples contact host (max score {int(mss)})"))
+            add_signal(pts, f"HA: {ha.get('samples')} samples contact host (max score {int(mss)})")
 
     if tfox.get("found"):
         conf = tfox.get("max_confidence")
         pts = max(75, int(conf)) if isinstance(conf, (int, float)) else 75
-        signals.append((pts, "listed on ThreatFox" + (f" (confidence {conf})" if conf is not None else "")))
+        add_signal(pts, "listed on ThreatFox" + (f" (confidence {conf})" if conf is not None else ""))
 
     if uhaus.get("found") and kind == "hash":
-        signals.append((75, "payload on URLhaus"))
+        add_signal(75, "payload on URLhaus")
 
     if abuse.get("found") and isinstance(abuse.get("abuse_score"), (int, float)):
         s = int(abuse["abuse_score"])
-        signals.append((s, f"AbuseIPDB {s}/100"))
+        add_signal(s, f"AbuseIPDB {s}/100")
 
     classification = (grey.get("classification") or "").lower()
     if grey.get("found"):
         if classification == "malicious":
-            signals.append((80, "GreyNoise malicious"))
+            add_signal(80, "GreyNoise malicious")
         elif classification == "benign" or grey.get("riot"):
             notes.append("GreyNoise benign/RIOT (known service)")
 
     if vt.get("sig_revoked"):
-        signals.append((60, "signing certificate revoked"))
+        add_signal(60, "signing certificate revoked")
     elif vt.get("sig_valid") and vt.get("signer"):
         notes.append(f"validly signed by {vt['signer']}")
 
@@ -2051,18 +2119,19 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
 
     pulses = int(otx.get("pulses") or 0)
     if otx.get("found") and pulses:
-        signals.append((60 if pulses >= 5 else 35, f"OTX {pulses} pulses"))
+        add_signal(60 if pulses >= 5 else 35, f"OTX {pulses} pulses")
 
     for r in results:  # per-source signals (URLhaus host/url, new domains, ...)
         for item in r.get("signals") or []:
-            signals.append((int(item[0]), str(item[1])))
+            add_signal(int(item[0]), str(item[1]))
 
-    if not signals and not any(r.get("found") for r in results):
+    # Context-only sources (IPinfo, clean Shodan, etc.) must not force LOW.
+    if not any(pts >= 1 for pts, _ in signals):
         return {
             "lines": ["SCORE: n/a (not in public intel)", "FAMILY: unknown"],
             "notes": build_llm_notes(results, "", "", "n/a", "unknown"),
             "score": None, "band": "UNKNOWN", "family": "", "role": "",
-            "flagged": 0, "benign_hint": notes, "reasons": [],
+            "flagged": 0, "benign_hint": notes, "reasons": notes[:],
             "signer": "", "sig_valid": False, "sig_revoked": False,
         }
 
@@ -2150,6 +2219,8 @@ def extract_nvidia_text(body: dict) -> str:
 
 
 LLM_TIMEOUT = 15
+LLM_FALLBACK_TIMEOUT = 10
+LLM_MAX_ATTEMPTS = 2  # keep GUI responsive after intel finishes (was up to 5 × 15s)
 
 SYSTEM_PROMPT = (
     "You are a senior SOC analyst writing the SUMMARY section of a threat-intel lookup report.\n"
@@ -2162,7 +2233,9 @@ SYSTEM_PROMPT = (
 )
 
 
-def nvidia_call(key: str, model: str, prompt: str, url: str = NVIDIA_URL) -> tuple[str | None, str]:
+def nvidia_call(
+    key: str, model: str, prompt: str, url: str = NVIDIA_URL, timeout: float = LLM_TIMEOUT
+) -> tuple[str | None, str]:
     payload = {
         "model": model,
         "temperature": 0.0,
@@ -2185,7 +2258,7 @@ def nvidia_call(key: str, model: str, prompt: str, url: str = NVIDIA_URL) -> tup
             "Accept": "application/json",
         },
         json=payload,
-        timeout=LLM_TIMEOUT,
+        timeout=timeout,
     )
     if err or status in (401, 403, 429, 500, 502, 503, 504):
         return None, f"LLM HTTP/network: {err or status}"
@@ -2202,7 +2275,7 @@ def nvidia_call(key: str, model: str, prompt: str, url: str = NVIDIA_URL) -> tup
 
 
 def briefing_prompt(notes: str, indicator: str, kind: str) -> str:
-    subject = {"ip": "IPv4 address", "domain": "domain", "url": "URL"}.get(kind, "file hash")
+    subject = {"ip": "IP address", "domain": "domain", "url": "URL"}.get(kind, "file hash")
     what_is = {
         "ip": "who owns it (organisation, ASN, country, usage type), what it is known for",
         "domain": "registrar, age, categories, what it resolves to, what it is known for",
@@ -2344,10 +2417,16 @@ def nvidia_explain(notes: str, indicator: str, kind: str, cfg: dict) -> tuple[st
         (cfg.get("nvidia_gemma") or "", cfg.get("nvidia_gemma_model") or NVIDIA_GEMMA_MODEL, "gemma", NVIDIA_URL),
     ]
     last = "no summary key in config.json"
+    tried = 0
     for key, model, role, url in attempts:
         if not key:
             continue
-        text, status = nvidia_call(key, model, prompt, url)
+        if tried >= LLM_MAX_ATTEMPTS:
+            last = f"stopped after {LLM_MAX_ATTEMPTS} summary attempts ({last})"
+            break
+        timeout = LLM_TIMEOUT if tried == 0 else LLM_FALLBACK_TIMEOUT
+        tried += 1
+        text, status = nvidia_call(key, model, prompt, url, timeout=timeout)
         cleaned = shape_summary(clean_briefing(text or ""))
         if not cleaned:
             last = status if not text else f"{role} returned its plan, not a summary"
@@ -2457,32 +2536,59 @@ def fallback_what(notes: str) -> str:
     return "\n".join(kept)
 
 
-def save_report(file_hash: str, text: str) -> Path:
+def save_report(file_hash: str, text: str, payload: dict | None = None) -> Path:
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     name = re.sub(r"[^a-z0-9._-]+", "_", file_hash.lower()).strip("_")[:80] or "indicator"
     path = REPORTS_DIR / f"{name}_{stamp}.md"
     path.write_text(text, encoding="utf-8")
+    if payload is not None:
+        json_path = REPORTS_DIR / f"{name}_{stamp}.json"
+        try:
+            slim = {
+                "indicator": payload.get("indicator"),
+                "kind": payload.get("kind"),
+                "label": payload.get("label"),
+                "band": payload.get("band"),
+                "score": payload.get("score"),
+                "family": payload.get("family"),
+                "role": payload.get("role"),
+                "reasons": payload.get("reasons"),
+                "summary": payload.get("summary"),
+                "action": payload.get("action"),
+                "iocs": payload.get("iocs"),
+                "gap": payload.get("gap"),
+                "results": [
+                    {k: v for k, v in r.items() if k != "raw"}
+                    for r in (payload.get("results") or [])
+                ],
+                "report_path": str(path),
+                "generated_at": utc_now(),
+            }
+            json_path.write_text(json.dumps(slim, indent=2, ensure_ascii=False), encoding="utf-8")
+        except (OSError, TypeError, ValueError) as exc:
+            say(f"[!] could not save JSON report: {exc}", logging.WARNING)
     return path
 
 
 def usage() -> None:
     say("Usage:")
     say("  IOC_Phantom.exe")
-    say("  IOC_Phantom.exe <IOC> [<IOC> ...]      (MD5|SHA1|SHA256|IPv4|domain|URL)")
-    say("  python ioc_hunter_ai_combined.py <MD5|SHA1|SHA256|IPv4|domain|URL>")
+    say("  IOC_Phantom.exe <IOC> [<IOC> ...]      (MD5|SHA1|SHA256|IPv4|IPv6|domain|URL)")
+    say("  python ioc_hunter_ai_combined.py <MD5|SHA1|SHA256|IPv4|IPv6|domain|URL>")
     say("  python ioc_hunter_ai_combined.py --gui")
     say("  python ioc_hunter_ai_combined.py --cli")
     say("  python ioc_hunter_ai_combined.py --set-pcloud     (enter pCloud link + password)")
     say("  python ioc_hunter_ai_combined.py --reset-pcloud   (forget stored pCloud link)")
     say("")
     say("No argument opens the GUI. Pass an IOC or --cli for the console.")
+    say("With IOC args on the command line, the tool exits after the batch (no interactive prompt).")
     say("Defanged input is fine (1.2.3[.]4, evil[.]com, hxxp://...).")
     say("Results are cached for 24h (not-found: 2h). Prefix ! to skip the cache: !evil.com")
     say("Keys load from pCloud into memory (link + password kept in Windows Credential Manager).")
     say("Local config.json is the fallback.")
     say(f"Log file: {LOG_PATH}")
-    say("Reports go to reports/")
+    say("Reports go to reports/ (.md + .json)")
 
 
 def normalize_hash(raw: str) -> str:
@@ -2491,7 +2597,7 @@ def normalize_hash(raw: str) -> str:
 
 def ask_hash() -> str | None:
     try:
-        raw = input("\nPaste hash / IPv4 / domain / URL (defanged OK, ! = skip cache, q = quit):\n> ")
+        raw = input("\nPaste hash / IP / domain / URL (defanged OK, ! = skip cache, q = quit):\n> ")
     except EOFError:
         return None
     return raw
@@ -2531,7 +2637,10 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
             job("IPinfo", lambda: query_ipinfo(indicator, cfg.get("ipinfo") or "")),
         ]
-        label = "IPv4"
+        try:
+            label = "IPv6" if ipaddress.ip_address(indicator).version == 6 else "IPv4"
+        except ValueError:
+            label = "IP"
     elif kind == "domain":
         jobs = [
             job("VirusTotal", lambda: query_vt_domain(indicator, vt)),
@@ -2588,31 +2697,41 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
     iocs = collect_iocs(indicator, results, same_file)
     explained, status = nvidia_explain(verdict["notes"], indicator, kind, cfg)
     if explained:
-        summary = "SUMMARY:\n" + explained
+        summary_body = explained
+        summary = "## Summary\n\n" + explained
         say(f"[+] summary: {status}")
     else:
-        summary = "SUMMARY (LLM unavailable - raw source notes):\n" + fallback_what(verdict["notes"])
+        summary_body = fallback_what(verdict["notes"])
+        summary = "## Summary (LLM unavailable — raw source notes)\n\n" + summary_body
         say(f"[!] all summary models failed: {status}")
-    action = "RECOMMENDED ACTION:\n" + recommend(kind, verdict, iocs)
+    action_body = recommend(kind, verdict, iocs)
+    action = "## Recommended action\n\n" + action_body
     ioc_block = format_iocs(iocs)
+    if ioc_block.startswith("IOCs"):
+        ioc_md = "## Related IOCs\n\n" + ioc_block
+    else:
+        ioc_md = "## Related IOCs\n\n" + ioc_block
     gap = no_data_line(results)
+    gap_md = ("## Coverage\n\n" + gap) if gap else ""
+    meta = (
+        f"| Field | Value |\n|---|---|\n"
+        f"| Score | {verdict.get('score') if verdict.get('score') is not None else 'n/a'} |\n"
+        f"| Band | {verdict.get('band') or 'UNKNOWN'} |\n"
+        f"| Family | {verdict.get('family') or 'unknown'} |\n"
+        f"| Role | {verdict.get('role') or 'unknown'} |\n"
+    )
+    risk_md = "## Risk card\n\n" + meta + "\n" + "\n".join(f"- {line}" for line in card)
 
     # Verdict last on screen (closest to the prompt), first in the saved report.
-    top = ["\n".join(card), summary, action, ioc_block] + ([gap] if gap else [])
+    top = [risk_md, summary, action, ioc_md] + ([gap_md] if gap_md else [])
     for part in top:
         say("")
         say(part)
 
-    text = "\n\n".join([header] + top + ["---"] + blocks) + "\n"
+    text = "\n\n".join([header, risk_md, summary, action, ioc_md] + ([gap_md] if gap_md else []) + ["---", "# Sources"] + blocks) + "\n"
     path = None
     code = 0
-    try:
-        path = save_report(indicator, text)
-        say(f"[+] report saved: {path}")
-    except OSError as exc:
-        say(f"[!] could not save report: {exc}", logging.ERROR)
-        code = 1
-    return {
+    out = {
         "code": code,
         "indicator": indicator,
         "kind": kind,
@@ -2628,6 +2747,7 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
         "action": action,
         "iocs": ioc_block,
         "gap": gap or "",
+        "llm_status": status,
         "results": results,
         "blocks": blocks,
         "top": top,
@@ -2635,6 +2755,14 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
         "report_path": path,
         "job_count": len(jobs),
     }
+    try:
+        path = save_report(indicator, text, out)
+        out["report_path"] = path
+        say(f"[+] report saved: {path}")
+    except OSError as exc:
+        say(f"[!] could not save report: {exc}", logging.ERROR)
+        out["code"] = 1
+    return out
 
 
 def run_jobs(jobs: list) -> list[dict]:
@@ -2844,6 +2972,10 @@ def run_cli(argv: list[str]) -> int:
         if len(ioc_args) > 1:
             say(f"\n[*] batch {i}/{len(ioc_args)}: {arg}")
         code = max(code, process_raw(arg, cfg) or 0)
+
+    # Batch mode: exit after argv IOCs so scripts / README examples do not hang.
+    if ioc_args:
+        return code
 
     while True:
         result = process_raw(ask_hash(), cfg)
