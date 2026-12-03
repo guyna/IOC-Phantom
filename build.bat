@@ -25,6 +25,6 @@ if not exist config.json if exist config.example.json copy /Y config.example.jso
 echo.
 echo [+] Ready: IOC_Phantom.exe
 echo     First run asks for the pCloud link + password (saved in Windows Credential Manager).
-    Optional fallback: config.json next to the EXE.
+echo     Optional fallback: config.json next to the EXE.
 echo     Reports go to reports\
 endlocal

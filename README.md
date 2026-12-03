@@ -1,6 +1,6 @@
 # IOC Phantom
 
-Local SOC triage tool: paste a hash / IP / domain / URL, query free intel sources, show a risk card + AI summary, and save a report.
+Local SOC triage tool: paste a hash / IPv4 / IPv6 / domain / URL, query free intel sources, show a risk card + AI summary, and save a report.
 
 ## Sources
 - VirusTotal Public API (key)
@@ -28,7 +28,7 @@ Creates `IOC_Phantom.exe` in this folder. If you use `config.json`, put it next 
 ## Run
 Double-click the EXE to open the GUI.
 
-CMD with one or more IOCs (CLI, no window):
+CMD with one or more IOCs (CLI, no window — exits after the batch):
 ```bat
 IOC_Phantom.exe 3a2b...64chars 185.220.101.34 evil[.]com
 ```
@@ -49,12 +49,14 @@ Reports go to `reports\<indicator>_<timestamp>.md`.
 Log file: `ioc_hunter_ai_combined.log` next to the EXE.
 
 ## GUI tips
-- Click a source to see its details.
-- VirusTotal click copies `VT Score: x/y`; AbuseIPDB click copies a Markdown `Field | Value` table (for client emails / reports).
-- **Paste & Hunt** pastes the clipboard and runs; **Copy IOCs** in the Related IOCs tab.
+- Click a source for details. Use the **copy** control on VirusTotal / AbuseIPDB rows (click alone does not overwrite the clipboard).
+- **Copy** on the summary / action panels; **Copy IOCs** in the Related IOCs tab.
+- **Paste & Hunt** pastes the clipboard and runs. Multi-line paste queues a batch.
+- **Recent** re-hunts a previous indicator; **Reports folder** opens saved `.md` / `.json` reports.
+- `host:port` (e.g. `evil.com:443`) is treated as the host.
 
 ## Free VT limits
-- 4 requests / minute
+- 4 requests / minute (local limiter sleeps outside the lock so parallel VT calls can queue fairly)
 - 500 / day
 - Not for commercial use per the ToS
 

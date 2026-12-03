@@ -1,0 +1,128 @@
+"""Offline unit tests for IOC Phantom core helpers (no network)."""
+
+from __future__ import annotations
+
+import unittest
+
+import ioc_hunter_ai_combined as m
+
+
+class ClassifyInputTests(unittest.TestCase):
+    def test_ipv4_and_defanged(self):
+        self.assertEqual(m.classify_input("8.8.8.8"), ("ip", "8.8.8.8"))
+        self.assertEqual(m.classify_input("1.2.3[.]4"), ("ip", "1.2.3.4"))
+        self.assertEqual(m.classify_input("8.8.8.8:53"), ("ip", "8.8.8.8"))
+
+    def test_private_ip_rejected(self):
+        kind, err = m.classify_input("10.0.0.1")
+        self.assertIsNone(kind)
+        self.assertIn("not a public IP", err)
+
+    def test_ipv6(self):
+        kind, value = m.classify_input("2001:4860:4860::8888")
+        self.assertEqual(kind, "ip")
+        self.assertEqual(value, "2001:4860:4860::8888")
+        kind, err = m.classify_input("::1")
+        self.assertIsNone(kind)
+        self.assertIn("not a public IP", err)
+
+    def test_domain_and_port(self):
+        self.assertEqual(m.classify_input("evil[.]com"), ("domain", "evil.com"))
+        self.assertEqual(m.classify_input("google.com:443"), ("domain", "google.com"))
+
+    def test_url_refang(self):
+        self.assertEqual(
+            m.classify_input("hxxp://evil[.]com/path"),
+            ("url", "http://evil.com/path"),
+        )
+
+    def test_hash_prefixes(self):
+        md5 = "a" * 32
+        self.assertEqual(m.classify_input(f"md5:{md5}"), ("hash", md5))
+
+
+class RiskCardTests(unittest.TestCase):
+    def test_empty_unknown(self):
+        card = m.risk_card([], "hash")
+        self.assertEqual(card["band"], "UNKNOWN")
+        self.assertIsNone(card["score"])
+
+    def test_clean_ip_context_unknown(self):
+        card = m.risk_card(
+            [
+                {"source": "AbuseIPDB", "found": False, "abuse_score": 0, "ok": True, "lines": []},
+                {"source": "IPinfo", "found": True, "asn": "AS15169", "ok": True, "lines": []},
+                {"source": "VirusTotal", "found": False, "engines": 90, "malicious": 0, "suspicious": 0, "ok": True},
+            ],
+            "ip",
+        )
+        self.assertEqual(card["band"], "UNKNOWN")
+        self.assertIsNone(card["score"])
+
+    def test_vt_hits_high(self):
+        card = m.risk_card(
+            [{
+                "source": "VirusTotal",
+                "found": True,
+                "engines": 70,
+                "malicious": 12,
+                "suspicious": 0,
+                "label": "emotet",
+                "categories": ["trojan"],
+            }],
+            "hash",
+        )
+        self.assertEqual(card["band"], "HIGH")
+        self.assertEqual(card["family"], "emotet")
+        self.assertGreaterEqual(card["score"], 70)
+
+    def test_domain_vt_uses_hash_tiers(self):
+        # 1 engine on domain should be 20 (hash tier), not 30 (ip tier)
+        card = m.risk_card(
+            [{"source": "VirusTotal", "found": True, "engines": 70, "malicious": 1, "suspicious": 0}],
+            "domain",
+        )
+        self.assertEqual(card["score"], 20)
+        self.assertEqual(card["band"], "LOW")
+
+    def test_urlhaus_signal(self):
+        card = m.risk_card(
+            [{
+                "source": "URLhaus",
+                "found": True,
+                "signals": [(80, "URLhaus: malware URL (online)")],
+                "family": "emotet",
+            }],
+            "url",
+        )
+        self.assertEqual(card["band"], "HIGH")
+        self.assertEqual(card["score"], 80)
+
+
+class PublicIpTests(unittest.TestCase):
+    def test_ipv4_port(self):
+        self.assertTrue(m.is_public_ip("8.8.8.8:53"))
+        self.assertFalse(m.is_public_ip("192.168.1.1:80"))
+
+    def test_ipv6(self):
+        self.assertTrue(m.is_public_ip("2001:4860:4860::8888"))
+        self.assertFalse(m.is_public_ip("::1"))
+
+
+class VtPointsTests(unittest.TestCase):
+    def test_tiers(self):
+        self.assertEqual(m._vt_points(1, 0, "hash"), 20)
+        self.assertEqual(m._vt_points(1, 0, "domain"), 20)
+        self.assertEqual(m._vt_points(1, 0, "ip"), 30)
+        self.assertEqual(m._vt_points(0, 0, "ip"), 0)
+
+
+class WantsGuiAndCliBatch(unittest.TestCase):
+    def test_wants_gui(self):
+        self.assertTrue(m.wants_gui(["prog"]))
+        self.assertFalse(m.wants_gui(["prog", "8.8.8.8"]))
+        self.assertFalse(m.wants_gui(["prog", "--cli"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,4 @@
-"""Desktop GUI for IOC Phantom — v10 dashboard layout."""
+"""Desktop GUI for IOC Phantom — v10.1 dashboard layout."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from ioc_hunter_ai_combined import (
     APP_NAME,
     APP_VERSION,
     LOG,
+    REPORTS_DIR,
     PCloudCredentialsNeeded,
     check_keys,
     classify_input,
@@ -27,6 +28,19 @@ from ioc_hunter_ai_combined import (
     run_lookup,
     save_pcloud_credentials,
 )
+
+
+def _ui_font(prefer: tuple[str, ...], fallback: str) -> str:
+    """Pick the first installed family so Linux/macOS still get a readable UI."""
+    try:
+        from tkinter import font as tkfont
+        available = {name.lower() for name in tkfont.families()}
+        for name in prefer:
+            if name.lower() in available:
+                return name
+    except Exception:
+        pass
+    return fallback
 
 # Spectral dark theme — charcoal + cyan accent
 UI = {
@@ -103,9 +117,15 @@ def source_metric(result: dict) -> str:
     state = _source_state(result)
     if state == "error":
         return "error"
+    source = str(result.get("source") or "")
+    engines = _int(result.get("engines"))
+    if engines is not None and engines > 0:
+        return f"{_int(result.get('malicious')) or 0}/{engines}"
+    score = _int(result.get("abuse_score"))
+    if score is not None and source == "AbuseIPDB":
+        return f"{score}/100"
     if state == "miss":
         return "not found"
-    source = str(result.get("source") or "")
     if source == "URLScan":
         mal = _int(result.get("malicious_scans")) or 0
         return f"{mal} malicious" if mal else f"{_int(result.get('scans')) or 0} scans"
@@ -113,12 +133,6 @@ def source_metric(result: dict) -> str:
         return str(result.get("risk") or "found")[:18]
     if source == "IPinfo":
         return str(result.get("asn") or "found")[:18]
-    engines = _int(result.get("engines"))
-    if engines:
-        return f"{_int(result.get('malicious')) or 0}/{engines}"
-    score = _int(result.get("abuse_score"))
-    if score is not None:
-        return f"{score}/100"
     for key in ("classification", "verdict"):
         val = str(result.get(key) or "").strip()
         if val:
@@ -143,12 +157,14 @@ def copy_snippet(result: dict, indicator: str = "") -> str:
     if source == "VirusTotal":
         if state == "error":
             return ""
+        engines = _int(result.get("engines"))
+        if engines is not None:
+            return f"VT Score: {_int(result.get('malicious')) or 0}/{engines}"
         if state == "miss":
             return "VT Score: not found"
-        engines = _int(result.get("engines")) or 0
-        return f"VT Score: {_int(result.get('malicious')) or 0}/{engines}"
+        return ""
     if source == "AbuseIPDB":
-        if state != "ok":
+        if result.get("error"):
             return ""
         rows: list[tuple[str, str]] = []
         if indicator:
@@ -167,6 +183,9 @@ def copy_snippet(result: dict, indicator: str = "") -> str:
     return ""
 
 
+STATUS_RE = __import__("re").compile(r"^\[(?:\+|!|\*)\]")
+
+
 class GuiStatusHandler(logging.Handler):
     def __init__(self, q: queue.Queue[str]) -> None:
         super().__init__(level=logging.INFO)
@@ -177,7 +196,8 @@ class GuiStatusHandler(logging.Handler):
         try:
             msg = self.format(record).strip()
             if msg:
-                self.q.put_nowait(msg)
+                # Full stream for the Log tab; progress flag for the footer.
+                self.q.put_nowait((msg, bool(STATUS_RE.match(msg))))
         except Exception:
             pass
 
@@ -272,8 +292,10 @@ class PhantomApp(ctk.CTk):
         self._rows: dict[str, dict] = {}
         self._selected: str | None = None
         self._dialog: PCloudDialog | None = None
+        self._hunt_queue: list[tuple[str, str, bool]] = []
+        self._history: list[str] = []
 
-        self.status_q: queue.Queue[str] = queue.Queue()
+        self.status_q: queue.Queue[tuple[str, bool]] = queue.Queue()
         self.result_q: queue.Queue[tuple[str, object]] = queue.Queue()
         self._log_handler = GuiStatusHandler(self.status_q)
         LOG.addHandler(self._log_handler)
@@ -286,13 +308,18 @@ class PhantomApp(ctk.CTk):
     # ------------------------------------------------------------ layout
 
     def _build(self) -> None:
-        self._sans = ctk.CTkFont(family="Segoe UI", size=13)
-        self._sans_bold = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
-        self._body = ctk.CTkFont(family="Segoe UI", size=14)
-        self._mono = ctk.CTkFont(family="Consolas", size=13)
-        self._mono_bold = ctk.CTkFont(family="Consolas", size=13, weight="bold")
-        self._cap = ctk.CTkFont(family="Segoe UI", size=11, weight="bold")
-        self._small = ctk.CTkFont(family="Segoe UI", size=11)
+        sans = _ui_font(("Segoe UI", "Inter", "Noto Sans", "DejaVu Sans", "Helvetica"), "TkDefaultFont")
+        mono = _ui_font(("Consolas", "Cascadia Mono", "JetBrains Mono", "DejaVu Sans Mono", "Menlo"), "TkFixedFont")
+        self._sans = ctk.CTkFont(family=sans, size=13)
+        self._sans_bold = ctk.CTkFont(family=sans, size=13, weight="bold")
+        self._body = ctk.CTkFont(family=sans, size=14)
+        self._mono = ctk.CTkFont(family=mono, size=13)
+        self._mono_bold = ctk.CTkFont(family=mono, size=13, weight="bold")
+        self._cap = ctk.CTkFont(family=sans, size=11, weight="bold")
+        self._small = ctk.CTkFont(family=sans, size=11)
+        self._title = ctk.CTkFont(family=sans, size=20, weight="bold")
+        self._score = ctk.CTkFont(family=sans, size=32, weight="bold")
+        self._family = ctk.CTkFont(family=sans, size=17, weight="bold")
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(3, weight=3)
@@ -304,13 +331,22 @@ class PhantomApp(ctk.CTk):
         bar = ctk.CTkFrame(top, fg_color="transparent")
         bar.pack(fill="x", padx=18, pady=(12, 10))
 
-        ctk.CTkLabel(bar, text=APP_NAME, font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
+        ctk.CTkLabel(bar, text=APP_NAME, font=self._title,
                      text_color=UI["accent"]).pack(side="left")
         ctk.CTkLabel(bar, text=f"v{APP_VERSION}", font=self._small, text_color=UI["muted"]).pack(
             side="left", padx=(6, 18), pady=(6, 0))
 
+        self.history = ctk.CTkOptionMenu(
+            bar, values=["Recent"], command=self._pick_history, width=120, height=38,
+            fg_color=UI["panel_hi"], button_color=UI["border"], button_hover_color=UI["select"],
+            text_color=UI["muted"], font=self._small, dropdown_fg_color=UI["panel"],
+            dropdown_hover_color=UI["select"], dropdown_text_color=UI["text"],
+        )
+        self.history.pack(side="left", padx=(0, 8))
+        self.history.configure(state="disabled")
+
         self.entry = ctk.CTkEntry(
-            bar, placeholder_text="Paste hash / IPv4 / domain / URL (defanged OK)", height=38, font=self._mono,
+            bar, placeholder_text="Paste hash / IP / domain / URL (defanged OK; multi-line = batch)", height=38, font=self._mono,
             fg_color=UI["bg"], border_color=UI["border"], text_color=UI["text"], placeholder_text_color=UI["muted"],
         )
         self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -351,7 +387,7 @@ class PhantomApp(ctk.CTk):
         ctk.CTkLabel(score_col, text="RISK SCORE", font=self._cap, text_color=UI["muted"], anchor="w").pack(anchor="w")
         srow = ctk.CTkFrame(score_col, fg_color="transparent")
         srow.pack(anchor="w")
-        self.score_value = ctk.CTkLabel(srow, text="—", font=ctk.CTkFont(family="Segoe UI", size=32, weight="bold"),
+        self.score_value = ctk.CTkLabel(srow, text="—", font=self._score,
                                         text_color=UI["text"])
         self.score_value.pack(side="left")
         self.score_max = ctk.CTkLabel(srow, text="", font=self._body, text_color=UI["muted"])
@@ -365,14 +401,18 @@ class PhantomApp(ctk.CTk):
         fam_col = ctk.CTkFrame(verdict, fg_color="transparent")
         fam_col.grid(row=0, column=2, sticky="ew", padx=(0, 18), pady=10)
         ctk.CTkLabel(fam_col, text="FAMILY / ROLE", font=self._cap, text_color=UI["muted"], anchor="w").pack(fill="x")
-        self.family_value = ctk.CTkLabel(fam_col, text="No indicator scanned yet", font=ctk.CTkFont(family="Segoe UI", size=17, weight="bold"),
+        self.family_value = ctk.CTkLabel(fam_col, text="No indicator scanned yet", font=self._family,
                                          text_color=UI["text"], anchor="w", justify="left", wraplength=640)
         self.family_value.pack(fill="x")
         self.reasons = ctk.CTkLabel(fam_col, text="", font=self._small, text_color=UI["muted"], anchor="w",
                                     justify="left", wraplength=640)
         self.reasons.pack(fill="x", pady=(2, 0))
 
-        # spacer row 2 unused (keeps weights readable)
+        self.gap_banner = ctk.CTkLabel(
+            self, text="", font=self._small, text_color="#fca5a5", anchor="w", justify="left", wraplength=1100,
+        )
+        self.gap_banner.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 4))
+
         # ── middle: summary + action | sources
         mid = ctk.CTkFrame(self, fg_color="transparent")
         mid.grid(row=3, column=0, sticky="nsew", padx=18, pady=0)
@@ -383,7 +423,12 @@ class PhantomApp(ctk.CTk):
 
         sum_panel = self._panel(mid)
         sum_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
-        self._caption(sum_panel, "AI ANALYST SUMMARY")
+        sum_head = ctk.CTkFrame(sum_panel, fg_color="transparent")
+        sum_head.pack(fill="x", padx=14, pady=(10, 2))
+        ctk.CTkLabel(sum_head, text="AI ANALYST SUMMARY", font=self._cap, text_color=UI["muted"], anchor="w").pack(
+            side="left")
+        self.copy_summary_btn = self._ghost_btn(sum_head, "Copy", self._copy_summary, width=64, height=24)
+        self.copy_summary_btn.pack(side="right")
         self.summary_box = self._textbox(sum_panel, self._body, wrap="word", bg=UI["panel"], border=0)
         self.summary_box.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
@@ -393,8 +438,12 @@ class PhantomApp(ctk.CTk):
         act_panel.grid_rowconfigure(1, weight=1)
         self.action_bar = ctk.CTkFrame(act_panel, width=4, corner_radius=2, fg_color=UI["border"])
         self.action_bar.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(8, 0), pady=10)
-        ctk.CTkLabel(act_panel, text="RECOMMENDED ACTION", font=self._cap, text_color=UI["muted"], anchor="w").grid(
-            row=0, column=1, sticky="ew", padx=12, pady=(10, 2))
+        act_head = ctk.CTkFrame(act_panel, fg_color="transparent")
+        act_head.grid(row=0, column=1, sticky="ew", padx=12, pady=(10, 2))
+        ctk.CTkLabel(act_head, text="RECOMMENDED ACTION", font=self._cap, text_color=UI["muted"], anchor="w").pack(
+            side="left")
+        self.copy_action_btn = self._ghost_btn(act_head, "Copy", self._copy_action, width=64, height=24)
+        self.copy_action_btn.pack(side="right")
         self.action_box = self._textbox(act_panel, self._body, wrap="word", bg=UI["panel"], border=0)
         self.action_box.grid(row=1, column=1, sticky="nsew", padx=(4, 8), pady=(0, 8))
 
@@ -403,7 +452,7 @@ class PhantomApp(ctk.CTk):
         head = ctk.CTkFrame(src_panel, fg_color="transparent")
         head.pack(fill="x", padx=14, pady=(10, 0))
         ctk.CTkLabel(head, text="SOURCES", font=self._cap, text_color=UI["muted"]).pack(side="left")
-        ctk.CTkLabel(head, text="click a source for details  ·  'copy' rows also copy", font=self._small,
+        ctk.CTkLabel(head, text="click for details  ·  use copy on VT / AbuseIPDB rows", font=self._small,
                      text_color=UI["muted"]).pack(side="right")
         legend = ctk.CTkFrame(src_panel, fg_color="transparent")
         legend.pack(fill="x", padx=14, pady=(2, 4))
@@ -455,7 +504,9 @@ class PhantomApp(ctk.CTk):
         self.status.pack(side="left", fill="x", expand=True)
         self.open_btn = self._ghost_btn(foot, "Open report", self._open_report, width=120, height=30)
         self.open_btn.configure(state="disabled")
-        self.open_btn.pack(side="right")
+        self.open_btn.pack(side="right", padx=(8, 0))
+        self.folder_btn = self._ghost_btn(foot, "Reports folder", self._open_reports_folder, width=130, height=30)
+        self.folder_btn.pack(side="right")
 
         self.entry.focus_set()
 
@@ -549,9 +600,17 @@ class PhantomApp(ctk.CTk):
 
     def _add_row(self, name: str, r: dict) -> None:
         state = _source_state(r)
-        dot_color, metric_color = LIGHT[state]
+        # Context-only VT/AbuseIPDB (ok response, no malice) still show a green-ish metric via engines/score.
+        if state == "miss" and (
+            (_int(r.get("engines")) or 0) > 0 or (r.get("source") == "AbuseIPDB" and r.get("abuse_score") is not None)
+        ):
+            state_for_color = "miss"
+        else:
+            state_for_color = state
+        dot_color, metric_color = LIGHT[state_for_color]
         base_name = str(r.get("source") or name)
-        copyable = base_name in COPYABLE and bool(copy_snippet(r, self.last_value or ""))
+        snippet = copy_snippet(r, self.last_value or "")
+        copyable = base_name in COPYABLE and bool(snippet)
 
         row = ctk.CTkFrame(self.sources_list, fg_color="transparent", corner_radius=6, height=36)
         row.pack(fill="x", pady=1)
@@ -563,11 +622,15 @@ class PhantomApp(ctk.CTk):
         metric = ctk.CTkLabel(row, text=source_metric(r), font=self._mono_bold if state == "ok" else self._mono,
                               text_color=metric_color, anchor="e")
         metric.grid(row=0, column=2, sticky="e", padx=(6, 6))
-        icon = ctk.CTkLabel(row, text="copy" if copyable else "", font=self._small, text_color=UI["accent_dim"], width=48)
-        icon.grid(row=0, column=3, padx=(0, 8))
+        if copyable:
+            icon = self._ghost_btn(row, "copy", lambda n=name: self._copy_source(n), width=48, height=24)
+            icon.grid(row=0, column=3, padx=(0, 8))
+        else:
+            icon = ctk.CTkLabel(row, text="", font=self._small, text_color=UI["accent_dim"], width=48)
+            icon.grid(row=0, column=3, padx=(0, 8))
 
         self._rows[name] = {"frame": row, "icon": icon, "copyable": copyable}
-        for w in (row, dot, lbl, metric, icon):
+        for w in (row, dot, lbl, metric):
             w.bind("<Button-1>", lambda _e, n=name: self._on_source_click(n))
             w.bind("<Enter>", lambda _e, n=name: self._hover(n, True))
             w.bind("<Leave>", lambda _e, n=name: self._hover(n, False))
@@ -593,18 +656,24 @@ class PhantomApp(ctk.CTk):
         self.details_title.configure(text=name)
         self._write_box(self.sources_box, block)
         self.tabs.set("Source details")
-        row = self._rows.get(name) or {}
-        if not row.get("copyable"):
-            return
+
+    def _copy_source(self, name: str) -> None:
+        self._on_source_click(name)
         snippet = copy_snippet(self._source_results.get(name) or {}, self.last_value or "")
         if not snippet:
+            self._set_status(f"Nothing to copy for {name}")
             return
         self._clipboard(snippet)
         first = snippet.splitlines()[0] if "\n" not in snippet else f"{name} table ({len(snippet.splitlines()) - 2} rows)"
         self._set_status(f"Copied: {first}")
-        icon = row["icon"]
-        icon.configure(text="copied", text_color=LIGHT["ok"][0])
-        self.after(1500, lambda: icon.winfo_exists() and icon.configure(text="copy", text_color=UI["accent_dim"]))
+        row = self._rows.get(name) or {}
+        icon = row.get("icon")
+        if icon is not None and hasattr(icon, "configure"):
+            try:
+                icon.configure(text="copied")
+                self.after(1500, lambda: icon.winfo_exists() and icon.configure(text="copy"))
+            except Exception:
+                pass
 
     def _show_all(self) -> None:
         self._select(None)
@@ -616,6 +685,7 @@ class PhantomApp(ctk.CTk):
     def _clear_result(self) -> None:
         self._paint_verdict("UNKNOWN", None, "—")
         self.reasons.configure(text="")
+        self.gap_banner.configure(text="")
         self._write_box(self.summary_box, "")
         self._write_box(self.action_box, "")
         self._write_box(self.iocs_box, "")
@@ -662,6 +732,35 @@ class PhantomApp(ctk.CTk):
             return
         self._clipboard(text)
         self._set_status(f"Copied {len(text.splitlines())} IOC lines")
+
+    def _copy_box(self, box: ctk.CTkTextbox, empty_msg: str, ok_msg: str) -> None:
+        body = box.get("1.0", "end").strip()
+        if not body:
+            self._set_status(empty_msg)
+            return
+        self._clipboard(body)
+        self._set_status(ok_msg)
+
+    def _copy_summary(self) -> None:
+        self._copy_box(self.summary_box, "Nothing to copy yet", "Copied AI summary")
+
+    def _copy_action(self) -> None:
+        self._copy_box(self.action_box, "Nothing to copy yet", "Copied recommended action")
+
+    def _remember(self, value: str) -> None:
+        if value in self._history:
+            self._history.remove(value)
+        self._history.insert(0, value)
+        self._history = self._history[:15]
+        self.history.configure(values=self._history, state="normal")
+        self.history.set(value)
+
+    def _pick_history(self, choice: str) -> None:
+        if not choice or choice == "Recent" or self.busy:
+            return
+        self.entry.delete(0, "end")
+        self.entry.insert(0, choice)
+        self._hunt()
 
     # ------------------------------------------------------------ keys / boot
 
@@ -729,20 +828,36 @@ class PhantomApp(ctk.CTk):
             return
         raw = self.entry.get().strip()
         if not raw:
-            self._set_status("Paste a hash, IPv4, domain or URL")
+            self._set_status("Paste a hash, IP, domain or URL")
             return
         fresh = bool(self.skip_cache.get())
-        if raw.startswith("!"):
-            fresh = True
-            raw = raw[1:].strip()
-        kind, value = classify_input(raw)
-        if kind is None:
-            self._clear_result()
-            self._paint_verdict("UNKNOWN", None, "Invalid input")
-            self._write_box(self.summary_box, value or "invalid input")
-            self._set_status(value or "invalid input")
+        queued: list[tuple[str, str, bool]] = []
+        for line in [ln.strip() for ln in raw.splitlines() if ln.strip()]:
+            item_fresh = fresh
+            if line.startswith("!"):
+                item_fresh = True
+                line = line[1:].strip()
+            kind, value = classify_input(line)
+            if kind is None:
+                if not queued:
+                    self._clear_result()
+                    self._paint_verdict("UNKNOWN", None, "Invalid input")
+                    self._write_box(self.summary_box, value or "invalid input")
+                    self._set_status(value or "invalid input")
+                    return
+                self._append_log(f"[!] skipped invalid: {line} ({value})")
+                continue
+            queued.append((value, kind, item_fresh))
+        if not queued:
+            self._set_status("No valid indicators to hunt")
             return
-        self._start_lookup(value, kind, fresh)
+        self.entry.delete(0, "end")
+        self.entry.insert(0, queued[0][0])
+        self._hunt_queue = queued[1:]
+        if self._hunt_queue:
+            self._set_status(f"Batch: 1/{len(queued)} — {len(self._hunt_queue)} queued")
+        self._start_lookup(queued[0][0], queued[0][1], queued[0][2])
+
 
     def _rescan(self) -> None:
         if self.busy or not self.last_value or not self.last_kind or self.cfg is None:
@@ -765,9 +880,28 @@ class PhantomApp(ctk.CTk):
         reasons = result.get("reasons") or []
         self.reasons.configure(text="  ·  ".join(str(r) for r in reasons) if reasons else "No detections reported")
 
-        summary = _strip_heading(str(result.get("summary") or ""),
-                                 ("SUMMARY (LLM unavailable - raw source notes)", "SUMMARY"))
-        action = _strip_heading(str(result.get("action") or ""), ("RECOMMENDED ACTION",))
+        gap = str(result.get("gap") or "").strip()
+        failed = "Failed/skipped:" in gap
+        self.gap_banner.configure(
+            text=gap.replace("\n", "  |  ") if gap else "",
+            text_color="#fca5a5" if failed else UI["muted"],
+        )
+
+        summary = _strip_heading(
+            str(result.get("summary") or ""),
+            (
+                "SUMMARY (LLM unavailable - raw source notes)",
+                "SUMMARY (LLM unavailable — raw source notes)",
+                "## Summary (LLM unavailable — raw source notes)",
+                "## Summary (LLM unavailable - raw source notes)",
+                "## Summary",
+                "SUMMARY",
+            ),
+        )
+        action = _strip_heading(
+            str(result.get("action") or ""),
+            ("## Recommended action", "RECOMMENDED ACTION"),
+        )
         iocs = _strip_ioc_label(str(result.get("iocs") or "")) or "none beyond the queried indicator"
         self._write_box(self.summary_box, summary)
         self._write_box(self.action_box, action)
@@ -788,36 +922,62 @@ class PhantomApp(ctk.CTk):
         self._all_sources_text = "\n\n".join(p for p in parts if p)
         self._show_all()
 
+        indicator = str(result.get("indicator") or self.last_value or "")
+        if indicator:
+            self._remember(indicator)
+
         path = result.get("report_path")
         self.report_path = Path(path) if path else None
         self.open_btn.configure(state="normal" if self.report_path else "disabled")
-        if self.report_path:
+        if self._hunt_queue:
+            left = len(self._hunt_queue)
+            self._set_status(f"Batch item done — {left} remaining")
+        elif self.report_path:
             self._set_status(f"Report saved: {self.report_path}")
         elif result.get("code"):
             self._set_status("Lookup finished but the report was not saved")
         else:
             self._set_status("Lookup finished")
 
+
+    def _open_path(self, path: Path, missing: str) -> None:
+        if not path.exists():
+            messagebox.showinfo(APP_NAME, missing)
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"Could not open:\n{exc}")
+
     def _open_report(self) -> None:
         if not self.report_path or not self.report_path.is_file():
             messagebox.showinfo(APP_NAME, "No report file yet.")
             return
-        try:
-            if sys.platform == "win32":
-                os.startfile(str(self.report_path))  # type: ignore[attr-defined]
-            else:
-                subprocess.Popen(["xdg-open", str(self.report_path)])
-        except OSError as exc:
-            messagebox.showerror(APP_NAME, f"Could not open report:\n{exc}")
+        self._open_path(self.report_path, "No report file yet.")
+
+    def _open_reports_folder(self) -> None:
+        REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        self._open_path(REPORTS_DIR, f"Reports folder missing:\n{REPORTS_DIR}")
+
 
     # ------------------------------------------------------------ queue pump
 
     def _poll(self) -> None:
         try:
             while True:
-                msg = self.status_q.get_nowait()
+                item = self.status_q.get_nowait()
+                if isinstance(item, tuple):
+                    msg, is_progress = item
+                else:
+                    msg, is_progress = item, True
                 self._append_log(msg)
-                self._set_status(msg)
+                if is_progress:
+                    self._set_status(msg)
         except queue.Empty:
             pass
         try:
@@ -848,14 +1008,21 @@ class PhantomApp(ctk.CTk):
                     if isinstance(payload, dict):
                         self._apply_lookup(payload)
                     self._set_busy(False)
+                    if self._hunt_queue and self.cfg is not None:
+                        value, kind2, fresh = self._hunt_queue.pop(0)
+                        self.entry.delete(0, "end")
+                        self.entry.insert(0, value)
+                        self.after(50, lambda v=value, k=kind2, f=fresh: self._start_lookup(v, k, f))
                 elif kind == "lookup_err":
                     self._paint_verdict("UNKNOWN", None, "Lookup failed")
                     self._write_box(self.summary_box, str(payload))
                     self._set_status("Lookup failed — see Log tab")
                     self._set_busy(False)
+                    self._hunt_queue.clear()
         except queue.Empty:
             pass
         self.after(120, self._poll)
+
 
     def _on_close(self) -> None:
         LOG.removeHandler(self._log_handler)
