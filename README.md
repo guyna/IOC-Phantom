@@ -2,6 +2,8 @@
 
 Local SOC triage tool: paste a hash / IPv4 / IPv6 / domain / URL, query free intel sources, show a risk card + AI summary, and save a report.
 
+API keys: local `config.json`, password-protected pCloud, or **both** (pCloud baseline + local overrides). See [CONFIG.md](CONFIG.md).
+
 ## Sources
 - VirusTotal Public API (key)
 - MalwareBazaar / abuse.ch (key)
@@ -52,8 +54,16 @@ Log file: `ioc_hunter_ai_combined.log` next to the EXE.
 - Click a source for details. Use the **copy** control on VirusTotal / AbuseIPDB rows (click alone does not overwrite the clipboard).
 - **Copy** on the summary / action panels; **Copy IOCs** in the Related IOCs tab.
 - **Paste & Hunt** pastes the clipboard and runs. Multi-line paste queues a batch.
-- **Recent** re-hunts a previous indicator; **Reports folder** opens saved `.md` / `.json` reports.
+- **Recent** re-hunts a previous indicator (persisted); **Copy brief** pastes a ticket-ready summary; **Reports folder** opens saved `.md` / `.json` reports.
+- **Keys** edits pCloud, local overrides, and disabled sources / daily budgets.
 - `host:port` (e.g. `evil.com:443`) is treated as the host.
+
+## Tests
+```bat
+python -m unittest tests.test_core -v
+set IOC_LIVE_TESTS=1
+python -m unittest tests.test_live -v
+```
 
 ## Free VT limits
 - 4 requests / minute (local limiter sleeps outside the lock so parallel VT calls can queue fairly)

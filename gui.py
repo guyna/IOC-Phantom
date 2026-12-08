@@ -1,4 +1,4 @@
-"""Desktop GUI for IOC Phantom — v10.1 dashboard layout."""
+"""Desktop GUI for IOC Phantom — v10.2 dashboard layout."""
 
 from __future__ import annotations
 
@@ -17,17 +17,25 @@ import customtkinter as ctk
 from ioc_hunter_ai_combined import (
     APP_NAME,
     APP_VERSION,
+    CACHE_PATH,
+    CONFIG_PATH,
     LOG,
     REPORTS_DIR,
     PCloudCredentialsNeeded,
     check_keys,
     classify_input,
+    client_brief,
+    find_config,
     get_pcloud_credentials,
     load_config,
     parse_pcloud_code,
     run_lookup,
+    save_local_config_fields,
     save_pcloud_credentials,
 )
+from ioc_phantom.budgets import budget_status
+from ioc_phantom.config_merge import FIELD_TO_CFG
+from ioc_phantom.history import history_list
 
 
 def _ui_font(prefer: tuple[str, ...], fallback: str) -> str:
@@ -138,6 +146,11 @@ def source_metric(result: dict) -> str:
         return str(result.get("risk") or "found")[:18]
     if source == "IPinfo":
         return str(result.get("asn") or "found")[:18]
+    if source.startswith("URLhaus") and _int(result.get("url_count")) is not None:
+        n = _int(result.get("url_count")) or 0
+        return f"{n} download URLs"
+    if source == "Shodan" and result.get("org"):
+        return str(result.get("org"))[:18]
     for key in ("classification", "verdict"):
         val = str(result.get(key) or "").strip()
         if val:
@@ -207,74 +220,127 @@ class GuiStatusHandler(logging.Handler):
             pass
 
 
-class PCloudDialog(ctk.CTkToplevel):
-    """Ask for the pCloud share link (or code) + link password. Calls on_save(code, password)."""
+class KeysDialog(ctk.CTkToplevel):
+    """pCloud link + local config.json editor. on_save_pcloud(code, password); on_save_local(updates)."""
 
-    def __init__(self, master, message: str, on_save, prefill_code: str = "") -> None:
+    def __init__(self, master, message: str, on_save_pcloud, on_save_local, prefill_code: str = "",
+                 local_values: dict | None = None, disabled: list | None = None,
+                 budget_lines: str = "", key_sources: str = "") -> None:
         super().__init__(master)
-        self.title(f"{APP_NAME} — pCloud keys")
+        self.title(f"{APP_NAME} — Keys")
         try:
             master.update_idletasks()
-            x = master.winfo_rootx() + max(0, (master.winfo_width() - 520) // 2)
-            y = master.winfo_rooty() + max(0, (master.winfo_height() - 330) // 3)
-            self.geometry(f"520x330+{x}+{y}")
+            x = master.winfo_rootx() + max(0, (master.winfo_width() - 560) // 2)
+            y = master.winfo_rooty() + max(0, (master.winfo_height() - 560) // 3)
+            self.geometry(f"560x560+{x}+{y}")
         except Exception:
-            self.geometry("520x330")
-        self.resizable(False, False)
+            self.geometry("560x560")
+        self.resizable(True, True)
         self.configure(fg_color=UI["bg"])
         self.transient(master)
-        self.on_save = on_save
+        self.on_save_pcloud = on_save_pcloud
+        self.on_save_local = on_save_local
         sans = ctk.CTkFont(family="Segoe UI", size=13)
         cap = ctk.CTkFont(family="Segoe UI", size=11, weight="bold")
+        self._entries: dict[str, ctk.CTkEntry] = {}
 
         ctk.CTkLabel(
-            self, text="Enter the pCloud share link and its password", font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            self, text="API keys (pCloud + local overlay)", font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
             text_color=UI["text"], anchor="w",
-        ).pack(fill="x", padx=20, pady=(18, 2))
-        self.msg = ctk.CTkLabel(self, text=message, font=sans, text_color=UI["muted"], anchor="w", wraplength=480, justify="left")
-        self.msg.pack(fill="x", padx=20, pady=(0, 10))
+        ).pack(fill="x", padx=20, pady=(14, 2))
+        self.msg = ctk.CTkLabel(self, text=message, font=sans, text_color=UI["muted"], anchor="w", wraplength=520, justify="left")
+        self.msg.pack(fill="x", padx=20, pady=(0, 6))
+        if key_sources:
+            ctk.CTkLabel(self, text=key_sources, font=ctk.CTkFont(family="Segoe UI", size=11),
+                         text_color=UI["accent"], anchor="w", wraplength=520, justify="left").pack(fill="x", padx=20, pady=(0, 6))
 
-        ctk.CTkLabel(self, text="SHARE LINK OR CODE", font=cap, text_color=UI["muted"], anchor="w").pack(fill="x", padx=20)
-        self.code = ctk.CTkEntry(self, height=34, font=sans, fg_color=UI["panel"], border_color=UI["border"])
-        self.code.pack(fill="x", padx=20, pady=(2, 8))
+        tabs = ctk.CTkTabview(self, fg_color=UI["panel"], border_color=UI["border"], border_width=1)
+        tabs.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        t_cloud = tabs.add("pCloud")
+        t_local = tabs.add("Local config")
+        t_src = tabs.add("Sources")
+
+        ctk.CTkLabel(t_cloud, text="SHARE LINK OR CODE", font=cap, text_color=UI["muted"], anchor="w").pack(fill="x", padx=8, pady=(8, 0))
+        self.code = ctk.CTkEntry(t_cloud, height=34, font=sans, fg_color=UI["bg"], border_color=UI["border"])
+        self.code.pack(fill="x", padx=8, pady=(2, 8))
         if prefill_code:
             self.code.insert(0, prefill_code)
+        ctk.CTkLabel(t_cloud, text="LINK PASSWORD", font=cap, text_color=UI["muted"], anchor="w").pack(fill="x", padx=8)
+        self.pwd = ctk.CTkEntry(t_cloud, height=34, font=sans, show="•", fg_color=UI["bg"], border_color=UI["border"])
+        self.pwd.pack(fill="x", padx=8, pady=(2, 8))
+        ctk.CTkLabel(t_cloud, text="pCloud is the shared baseline. Non-empty local fields override it.",
+                     font=ctk.CTkFont(family="Segoe UI", size=11), text_color=UI["muted"],
+                     wraplength=480, justify="left", anchor="w").pack(fill="x", padx=8, pady=(0, 8))
+        ctk.CTkButton(t_cloud, text="Save pCloud and reload", height=34, command=self._save_pcloud,
+                      fg_color=UI["accent_dim"], hover_color=UI["accent"], text_color=UI["accent_fg"]).pack(
+            anchor="e", padx=8, pady=(0, 8))
 
-        ctk.CTkLabel(self, text="LINK PASSWORD", font=cap, text_color=UI["muted"], anchor="w").pack(fill="x", padx=20)
-        self.pwd = ctk.CTkEntry(self, height=34, font=sans, show="•", fg_color=UI["panel"], border_color=UI["border"])
-        self.pwd.pack(fill="x", padx=20, pady=(2, 12))
-        self.pwd.bind("<Return>", lambda _e: self._save())
-        self.code.bind("<Return>", lambda _e: self.pwd.focus_set())
+        scroll = ctk.CTkScrollableFrame(t_local, fg_color=UI["panel"])
+        scroll.pack(fill="both", expand=True, padx=4, pady=4)
+        local_values = local_values or {}
+        for field, cfg_key in FIELD_TO_CFG.items():
+            ctk.CTkLabel(scroll, text=field, font=cap, text_color=UI["muted"], anchor="w").pack(fill="x", padx=4, pady=(6, 0))
+            ent = ctk.CTkEntry(scroll, height=30, font=sans, fg_color=UI["bg"], border_color=UI["border"], show="•")
+            ent.pack(fill="x", padx=4, pady=(0, 2))
+            if local_values.get(field) or local_values.get(cfg_key):
+                ent.insert(0, local_values.get(field) or local_values.get(cfg_key) or "")
+            self._entries[field] = ent
+        ctk.CTkButton(t_local, text="Save local overrides and reload", height=34, command=self._save_local,
+                      fg_color=UI["accent_dim"], hover_color=UI["accent"], text_color=UI["accent_fg"]).pack(
+            anchor="e", padx=8, pady=8)
+
+        ctk.CTkLabel(t_src, text="Disable sources (comma-separated names). Example: Shodan, Pulsedive",
+                     font=cap, text_color=UI["muted"], anchor="w", wraplength=480, justify="left").pack(
+            fill="x", padx=8, pady=(10, 4))
+        self.disabled = ctk.CTkEntry(t_src, height=34, font=sans, fg_color=UI["bg"], border_color=UI["border"])
+        self.disabled.pack(fill="x", padx=8, pady=(0, 8))
+        if disabled:
+            self.disabled.insert(0, ", ".join(disabled))
+        ctk.CTkLabel(t_src, text="Daily budgets (UTC)", font=cap, text_color=UI["muted"], anchor="w").pack(
+            fill="x", padx=8, pady=(8, 2))
+        bud = ctk.CTkTextbox(t_src, height=160, font=ctk.CTkFont(family="Consolas", size=12),
+                             fg_color=UI["bg"], border_color=UI["border"], border_width=1)
+        bud.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        bud.insert("1.0", budget_lines or "(no budget data yet)")
+        bud.configure(state="disabled")
+        ctk.CTkButton(t_src, text="Save source list and reload", height=34, command=self._save_sources,
+                      fg_color=UI["accent_dim"], hover_color=UI["accent"], text_color=UI["accent_fg"]).pack(
+            anchor="e", padx=8, pady=(0, 8))
 
         row = ctk.CTkFrame(self, fg_color="transparent")
-        row.pack(fill="x", padx=20)
-        ctk.CTkLabel(row, text="Stored in Windows Credential Manager", font=ctk.CTkFont(family="Segoe UI", size=11),
-                     text_color=UI["muted"]).pack(side="left")
-        ctk.CTkButton(row, text="Save and load keys", width=150, height=34, command=self._save,
-                      fg_color=UI["accent_dim"], hover_color=UI["accent"], text_color=UI["accent_fg"],
-                      font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold")).pack(side="right")
-        ctk.CTkButton(row, text="Cancel", width=80, height=34, command=self.destroy, fg_color=UI["panel_hi"],
-                      hover_color=UI["border"], text_color=UI["text"], font=sans).pack(side="right", padx=(0, 8))
-
+        row.pack(fill="x", padx=20, pady=(0, 12))
+        ctk.CTkButton(row, text="Close", width=80, height=32, command=self.destroy, fg_color=UI["panel_hi"],
+                      hover_color=UI["border"], text_color=UI["text"], font=sans).pack(side="right")
         self.after(150, self._grab)
 
     def _grab(self) -> None:
         try:
             self.lift()
             self.grab_set()
-            (self.pwd if self.code.get() else self.code).focus_set()
+            self.code.focus_set()
         except Exception:
             pass
 
-    def _save(self) -> None:
+    def _save_pcloud(self) -> None:
         raw = self.code.get().strip()
         code = parse_pcloud_code(raw)
         if not code:
-            self.msg.configure(text="Could not read a pCloud code from that link. Paste the full share link.", text_color="#fca5a5")
+            self.msg.configure(text="Could not read a pCloud code from that link.", text_color="#fca5a5")
             return
         password = self.pwd.get()
         self.destroy()
-        self.on_save(code, password)
+        self.on_save_pcloud(code, password)
+
+    def _save_local(self) -> None:
+        updates = {field: ent.get().strip() for field, ent in self._entries.items()}
+        self.destroy()
+        self.on_save_local(updates)
+
+    def _save_sources(self) -> None:
+        raw = self.disabled.get().strip()
+        disabled = [p.strip() for p in raw.split(",") if p.strip()]
+        self.destroy()
+        self.on_save_local({"disabled_sources": disabled})
 
 
 class PhantomApp(ctk.CTk):
@@ -296,9 +362,10 @@ class PhantomApp(ctk.CTk):
         self._source_blocks: dict[str, str] = {}
         self._rows: dict[str, dict] = {}
         self._selected: str | None = None
-        self._dialog: PCloudDialog | None = None
+        self._dialog: KeysDialog | None = None
         self._hunt_queue: list[tuple[str, str, bool]] = []
         self._history: list[str] = []
+        self._last_result: dict | None = None
 
         self.status_q: queue.Queue[tuple[str, bool]] = queue.Queue()
         self.result_q: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -510,10 +577,14 @@ class PhantomApp(ctk.CTk):
         self.open_btn = self._ghost_btn(foot, "Open report", self._open_report, width=120, height=30)
         self.open_btn.configure(state="disabled")
         self.open_btn.pack(side="right", padx=(8, 0))
+        self.brief_btn = self._ghost_btn(foot, "Copy brief", self._copy_brief, width=100, height=30)
+        self.brief_btn.configure(state="disabled")
+        self.brief_btn.pack(side="right", padx=(8, 0))
         self.folder_btn = self._ghost_btn(foot, "Reports folder", self._open_reports_folder, width=130, height=30)
         self.folder_btn.pack(side="right")
 
         self.entry.focus_set()
+        self._load_history()
 
     def _panel(self, parent) -> ctk.CTkFrame:
         return ctk.CTkFrame(parent, fg_color=UI["panel"], corner_radius=10, border_width=1, border_color=UI["border"])
@@ -752,6 +823,27 @@ class PhantomApp(ctk.CTk):
     def _copy_action(self) -> None:
         self._copy_box(self.action_box, "Nothing to copy yet", "Copied recommended action")
 
+    def _copy_brief(self) -> None:
+        if not self._last_result:
+            self._set_status("Nothing to copy yet")
+            return
+        text = str(self._last_result.get("brief") or client_brief(self._last_result))
+        if not text.strip():
+            self._set_status("Nothing to copy yet")
+            return
+        self._clipboard(text)
+        self._set_status("Copied client brief")
+
+    def _load_history(self) -> None:
+        try:
+            rows = history_list(CACHE_PATH, 15)
+        except Exception:
+            rows = []
+        self._history = [ind for ind, _kind in rows]
+        if self._history:
+            self.history.configure(values=self._history, state="normal")
+            self.history.set(self._history[0])
+
     def _remember(self, value: str) -> None:
         if value in self._history:
             self._history.remove(value)
@@ -800,9 +892,32 @@ class PhantomApp(ctk.CTk):
             self._dialog.lift()
             return
         code, _pwd = get_pcloud_credentials()
-        msg = message or ("Replace the stored link / password. Keys reload right after." if code
-                          else NO_KEYS_MSG)
-        self._dialog = PCloudDialog(self, msg, self._save_pcloud, prefill_code=code)
+        msg = message or (
+            "pCloud is the shared baseline; non-empty local fields override it."
+            if code else NO_KEYS_MSG
+        )
+        local_values: dict = {}
+        path = find_config()
+        if path and path.is_file():
+            try:
+                import json
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    local_values = data
+            except Exception:
+                pass
+        disabled = list((self.cfg or {}).get("disabled_sources") or local_values.get("disabled_sources") or [])
+        try:
+            budgets = budget_status(CACHE_PATH)
+            budget_lines = "\n".join(f"{k}: {v}" for k, v in budgets.items())
+        except Exception:
+            budget_lines = ""
+        src = str((self.cfg or {}).get("path") or "")
+        self._dialog = KeysDialog(
+            self, msg, self._save_pcloud, self._save_local_keys,
+            prefill_code=code, local_values=local_values, disabled=disabled,
+            budget_lines=budget_lines, key_sources=f"Active key source: {src}" if src else "",
+        )
 
     def _save_pcloud(self, code: str, password: str) -> None:
         if not save_pcloud_credentials(code, password):
@@ -816,6 +931,15 @@ class PhantomApp(ctk.CTk):
                 "Fix: install the keyring package and restart:\n    pip install keyring\n\n"
                 "(The built EXE already includes it.)",
             )
+        self._start_boot()
+
+    def _save_local_keys(self, updates: dict) -> None:
+        try:
+            path = save_local_config_fields(updates)
+            self._append_log(f"[+] local config saved: {path}")
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"Could not save config.json:\n{exc}")
+            return
         self._start_boot()
 
     # ------------------------------------------------------------ lookup
@@ -938,6 +1062,8 @@ class PhantomApp(ctk.CTk):
         if indicator:
             self._remember(indicator)
 
+        self._last_result = result
+        self.brief_btn.configure(state="normal")
         path = result.get("report_path")
         self.report_path = Path(path) if path else None
         self.open_btn.configure(state="normal" if self.report_path else "disabled")
