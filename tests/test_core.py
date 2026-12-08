@@ -126,3 +126,43 @@ class WantsGuiAndCliBatch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeConfigTests(unittest.TestCase):
+    def test_local_overrides_pcloud(self):
+        from ioc_phantom.config_merge import merge_configs
+        base = {"vt": "v" * 64, "groq": "", "path": "pCloud", "disabled_sources": []}
+        for k in ("ha", "bazaar", "abuseipdb", "otx", "greynoise", "shodan", "urlscan",
+                  "pulsedive", "ipinfo", "nvidia", "nvidia_summary", "nvidia_upgrade", "nvidia_gemma",
+                  "nvidia_model", "nvidia_summary_model", "nvidia_upgrade_model", "nvidia_gemma_model", "groq_model"):
+            base.setdefault(k, "")
+        overlay = {"groq_api_key": "g" * 40, "disabled_sources": ["Pulsedive"]}
+        merged, overridden = merge_configs(base, overlay)
+        self.assertEqual(merged["groq"], "g" * 40)
+        self.assertEqual(merged["vt"], "v" * 64)
+        self.assertIn("Pulsedive", merged["disabled_sources"])
+        self.assertIn("groq", overridden)
+
+
+class SourceToggleTests(unittest.TestCase):
+    def test_disabled(self):
+        self.assertFalse(m.source_enabled({"disabled_sources": ["Shodan"]}, "Shodan"))
+        self.assertTrue(m.source_enabled({"disabled_sources": ["Shodan"]}, "VirusTotal"))
+        self.assertFalse(m.source_enabled({"disabled_sources": ["URLhaus"]}, "URLhaus (payload)"))
+
+
+class ClientBriefTests(unittest.TestCase):
+    def test_brief_contains_score(self):
+        brief = m.client_brief({
+            "indicator": "8.8.8.8",
+            "label": "IPv4",
+            "kind": "ip",
+            "score": None,
+            "band": "UNKNOWN",
+            "family": "",
+            "reasons": [],
+            "results": [],
+            "action": "## Recommended action\n\nCheck logs.",
+        })
+        self.assertIn("8.8.8.8", brief)
+        self.assertIn("UNKNOWN", brief)

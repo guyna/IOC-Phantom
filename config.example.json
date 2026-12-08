@@ -21,5 +21,9 @@
   "nvidia_upgrade_api_key": "",
   "nvidia_upgrade_model": "",
   "nvidia_gemma_api_key": "",
-  "nvidia_gemma_model": ""
+  "nvidia_gemma_model": "",
+
+  "disabled_sources": [],
+  "vt_relationships": true,
+  "abuseipdb_verbose": true
 }

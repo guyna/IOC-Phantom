@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 APP_NAME = "IOC Phantom"
-APP_VERSION = "10.1"
+APP_VERSION = "10.2"
 
 import base64
 import ipaddress
@@ -25,6 +25,10 @@ from pathlib import Path
 
 import requests
 from requests.adapters import HTTPAdapter
+
+from ioc_phantom.budgets import budget_allow, budget_record, budget_status
+from ioc_phantom.config_merge import CONFIG_JSON_FIELDS, FIELD_TO_CFG, merge_configs
+from ioc_phantom.history import history_add, history_list
 
 # One shared HTTP session: reuses TCP/TLS connections across calls to the same host.
 SESSION = requests.Session()
@@ -135,12 +139,62 @@ def parse_config_data(data: dict, source: str) -> dict:
         "urlscan": (data.get("urlscan_api_key") or "").strip(),
         "pulsedive": (data.get("pulsedive_api_key") or "").strip(),
         "ipinfo": (data.get("ipinfo_api_key") or "").strip(),
+        "disabled_sources": [
+            str(x) for x in (data.get("disabled_sources") or []) if str(x).strip()
+        ],
+        "vt_relationships": bool(data.get("vt_relationships", True)),
+        "abuseipdb_verbose": bool(data.get("abuseipdb_verbose", True)),
         "path": source,
+        "overlay_keys": [],
     }
     say(f"[+] keys loaded from: {source}")
     for key, label, lo, hi in KEY_RULES:
         say(f"{label}: {key_status(cfg[key], lo, hi)}", logging.DEBUG)
     return cfg
+
+
+def load_local_config_raw() -> tuple[dict | None, Path | None, str]:
+    """Load local config.json as a dict. Returns (data, path, error)."""
+    path = find_config()
+    if path is None:
+        return None, None, "no local config.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        return None, path, f"config.json is invalid JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, path, "config.json is not a JSON object"
+    return data, path, ""
+
+
+def save_local_config_fields(updates: dict) -> Path:
+    """Merge updates into local config.json (create from example if missing). Returns path written."""
+    path = find_config() or (APP_DIR / "config.json")
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+    else:
+        example = APP_DIR / "config.example.json"
+        if example.is_file():
+            try:
+                data = json.loads(example.read_text(encoding="utf-8-sig"))
+            except json.JSONDecodeError:
+                data = {}
+        else:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+    for k, v in updates.items():
+        if k in CONFIG_JSON_FIELDS or k in FIELD_TO_CFG or k.endswith("_model") or k in {
+            "disabled_sources", "vt_relationships", "abuseipdb_verbose",
+        }:
+            data[k] = v
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
 
 
 # ---------------------------------------------------------------- pCloud credentials
@@ -310,29 +364,54 @@ def has_any_key(cfg: dict) -> bool:
 
 
 def load_config(*, interactive: bool = True) -> dict:
-    """Keys from pCloud (code + password from Credential Manager / env), else local config.json.
-    GUI mode (interactive=False) raises PCloudCredentialsNeeded so the window can ask for them."""
+    """Load keys: pCloud baseline (if set) merged with local config.json overlays.
+
+    Non-empty local fields win. If pCloud is missing/unreachable, local-only.
+    GUI mode (interactive=False) raises PCloudCredentialsNeeded when nothing usable loads.
+    """
     err = "config load failed"
     while True:
         code, password = get_pcloud_credentials()
         problem = "no pCloud link code set"
+        remote = None
         if code:
             remote, problem = load_config_from_pcloud(code, password)
-            if remote:
-                return remote
+
+        local_data, local_path, local_err = load_local_config_raw()
+        local_cfg = None
+        if local_data is not None:
+            local_cfg = parse_config_data(local_data, str(local_path))
+
+        if remote and local_data is not None:
+            merged, overridden = merge_configs(remote, local_data)
+            if "disabled_sources" not in local_data:
+                merged["disabled_sources"] = list(remote.get("disabled_sources") or [])
+            for flag in ("vt_relationships", "abuseipdb_verbose"):
+                if flag not in local_data:
+                    merged[flag] = remote.get(flag, True)
+            merged["overlay_keys"] = overridden
+            if overridden:
+                say(f"[+] keys: pCloud + local overlay ({len(overridden)} override(s)): {', '.join(overridden)}")
+            else:
+                say("[+] keys: pCloud (local config present, no key overrides)")
+            for key, label, lo, hi in KEY_RULES:
+                say(f"{label}: {key_status(merged[key], lo, hi)}", logging.DEBUG)
+            if has_any_key(merged):
+                return merged
+        if remote and has_any_key(remote):
+            if local_path and local_err:
+                say(f"[!] local config skipped: {local_err}")
+            return remote
+
         say(f"[!] {problem} - trying local config.json")
-        path = find_config()
-        if path is not None:
-            try:
-                data = json.loads(path.read_text(encoding="utf-8-sig"))
-                cfg = parse_config_data(data, str(path))
-                if has_any_key(cfg):
-                    return cfg
-                err = f"{path} has no API keys filled in (empty template?)"
-                say(f"[!] {err}")
-            except json.JSONDecodeError as exc:
-                err = f"config.json is invalid JSON: {exc}"
-                say(f"[!] {err}")
+        if local_cfg is not None:
+            if has_any_key(local_cfg):
+                return local_cfg
+            err = f"{local_path} has no API keys filled in (empty template?)"
+            say(f"[!] {err}")
+        elif local_err and local_path:
+            err = local_err
+            say(f"[!] {err}")
         else:
             err = f"no keys: {problem}, and no local config.json"
             say(f"[!] {err}")
@@ -640,14 +719,120 @@ def cache_put(source: str, kind: str, indicator: str, result: dict) -> None:
 
 def cached(source: str, kind: str, indicator: str, fn, fresh: bool):
     def job() -> dict:
+        # Budget key is the base source name (strip " (payload)" etc.)
+        budget_name = source.split(" (")[0]
+        ok_budget, budget_msg = budget_allow(CACHE_PATH, budget_name)
+        if not ok_budget:
+            result = base_result(source, "")
+            result["error"] = budget_msg
+            result["lines"].append(budget_msg)
+            say(f"[!] {source}: {budget_msg}")
+            return result
         if not fresh:
             hit = cache_get(source, kind, indicator)
             if hit is not None:
                 return hit
         result = fn()
+        # Count live calls that hit the network (skip missing-key / budget short-circuits).
+        err = str(result.get("error") or "").lower()
+        skipped = ("daily budget" in err) or (err.startswith("no ") and "key" in err) or err.startswith("no ")
+        if not skipped:
+            budget_record(CACHE_PATH, budget_name)
         cache_put(source, kind, indicator, result)
         return result
     return job
+
+
+def vt_fetch_relationships(kind: str, indicator: str, api_key: str, vt_result: dict) -> None:
+    """Optional VT relationship pivot into vt_result['iocs']. Mutates vt_result. Uses vt_get (rate-limited)."""
+    if not api_key or not vt_result.get("ok"):
+        return
+    if kind == "hash":
+        sha = vt_result.get("sha256") or (indicator if len(indicator) == 64 else "")
+        if len(sha) != 64:
+            return
+        url = f"https://www.virustotal.com/api/v3/files/{sha}/contacted_domains?limit=10"
+        status, body, err = vt_get(url, headers={"x-apikey": api_key, "Accept": "application/json"})
+        if err or not isinstance(body, dict):
+            return
+        iocs = list(vt_result.get("iocs") or [])
+        for item in body.get("data") or []:
+            if isinstance(item, dict) and item.get("id"):
+                iocs.append(("domain", str(item["id"]).lower()))
+        vt_result["iocs"] = iocs
+        if iocs:
+            vt_result.setdefault("lines", []).append(f"VT contacted domains: {len(iocs)}")
+    elif kind == "domain":
+        url = f"https://www.virustotal.com/api/v3/domains/{quote(indicator)}/resolutions?limit=10"
+        status, body, err = vt_get(url, headers={"x-apikey": api_key, "Accept": "application/json"})
+        if err or not isinstance(body, dict):
+            return
+        iocs = list(vt_result.get("iocs") or [])
+        for item in body.get("data") or []:
+            attrs = item.get("attributes") or {} if isinstance(item, dict) else {}
+            ip = attrs.get("ip_address")
+            if ip and is_public_ip(str(ip)):
+                iocs.append(("ip", str(ip)))
+        vt_result["iocs"] = iocs
+        if iocs:
+            vt_result.setdefault("lines", []).append(f"VT resolutions: {len(iocs)}")
+    elif kind == "ip":
+        url = f"https://www.virustotal.com/api/v3/ip_addresses/{quote(indicator)}/resolutions?limit=10"
+        status, body, err = vt_get(url, headers={"x-apikey": api_key, "Accept": "application/json"})
+        if err or not isinstance(body, dict):
+            return
+        iocs = list(vt_result.get("iocs") or [])
+        for item in body.get("data") or []:
+            attrs = item.get("attributes") or {} if isinstance(item, dict) else {}
+            host = attrs.get("host_name")
+            if host:
+                iocs.append(("domain", str(host).lower()))
+        vt_result["iocs"] = iocs
+        if iocs:
+            vt_result.setdefault("lines", []).append(f"VT resolutions: {len(iocs)}")
+
+
+def source_enabled(cfg: dict, source: str) -> bool:
+    disabled = {str(x).lower() for x in (cfg.get("disabled_sources") or [])}
+    base = source.split(" (")[0].lower()
+    return base not in disabled and source.lower() not in disabled
+
+
+def client_brief(result: dict) -> str:
+    """One pasteable brief for tickets / client email."""
+    lines = [
+        f"IOC Phantom brief — {result.get('indicator')}",
+        f"Type: {result.get('label') or result.get('kind')}",
+        f"Score: {result.get('score') if result.get('score') is not None else 'n/a'} "
+        f"({result.get('band') or 'UNKNOWN'})",
+        f"Family: {result.get('family') or 'unknown'}",
+    ]
+    if result.get("role"):
+        lines.append(f"Role: {result['role']}")
+    reasons = result.get("reasons") or []
+    if reasons:
+        lines.append("Signals: " + "; ".join(str(r) for r in reasons[:8]))
+    # VT / Abuse snippets
+    for r in result.get("results") or []:
+        name = str(r.get("source") or "")
+        if name.startswith("VirusTotal") or name == "AbuseIPDB":
+            snip = ""
+            if name.startswith("VirusTotal") and r.get("engines"):
+                snip = f"VT Score: {r.get('malicious') or 0}/{r.get('engines')}"
+            elif name == "AbuseIPDB" and r.get("abuse_score") is not None:
+                snip = f"AbuseIPDB: {r.get('abuse_score')}/100"
+            if snip:
+                lines.append(snip)
+    action = str(result.get("action") or "")
+    for prefix in ("## Recommended action", "RECOMMENDED ACTION"):
+        if action.lower().startswith(prefix.lower()):
+            action = action[len(prefix):].lstrip(":\n ")
+            break
+    if action.strip():
+        lines.append("")
+        lines.append("Recommended action:")
+        lines.append(action.strip())
+    return "\n".join(lines)
 
 
 def age_str(seconds: float) -> str:
@@ -1234,16 +1419,19 @@ def query_vt_ip(ip: str, api_key: str) -> dict:
     return result
 
 
-def query_abuseipdb(ip: str, api_key: str) -> dict:
+def query_abuseipdb(ip: str, api_key: str, verbose: bool = True) -> dict:
     result = base_result("AbuseIPDB", f"https://www.abuseipdb.com/check/{ip}")
     if not api_key:
         result["error"] = "no AbuseIPDB API key"
         result["lines"].append(result["error"])
         return result
+    params: dict = {"ipAddress": ip, "maxAgeInDays": 90}
+    if verbose:
+        params["verbose"] = "true"
     status, body, err = safe_get(
         ABUSEIPDB_URL,
         headers={"Key": api_key, "Accept": "application/json"},
-        params={"ipAddress": ip, "maxAgeInDays": 90},
+        params=params,
     )
     if err:
         result["error"] = "AbuseIPDB API key rejected" if status == 401 else err
@@ -1265,6 +1453,17 @@ def query_abuseipdb(ip: str, api_key: str) -> dict:
     ]
     if not result["found"]:
         result["lines"].insert(0, "no abuse reports (context only)")
+    # Verbose reports are context for the analyst — never scored.
+    if verbose:
+        recent = [r for r in (data.get("reports") or []) if isinstance(r, dict)]
+        if recent:
+            result["lines"].append(f"recent reports (up to {min(5, len(recent))}):")
+            for rep in recent[:5]:
+                cats = rep.get("categories") or []
+                comment = clip(rep.get("comment") or "", 100)
+                result["lines"].append(
+                    f"  {rep.get('reportedAt') or '?'} | cats {cats} | {comment or '(no comment)'}"
+                )
     return result
 
 
@@ -1371,13 +1570,33 @@ def query_shodan(ip: str, api_key: str) -> dict:
     hostnames = data.get("hostnames") or []
     result["ok"] = True
     result["found"] = True
+    result["org"] = str(data.get("org") or "")
+    result["ports"] = list(ports)
+    # Product / CVE tags from service banners (context only).
+    products: list[str] = []
+    cves: list[str] = []
+    for banner in data.get("data") or []:
+        if not isinstance(banner, dict):
+            continue
+        prod = banner.get("product") or (banner.get("http") or {}).get("component")
+        if prod and str(prod) not in products:
+            products.append(str(prod))
+        for v in banner.get("vulns") or {}:
+            if str(v) not in cves:
+                cves.append(str(v))
+    for v in (data.get("vulns") or {}):
+        if str(v) not in cves:
+            cves.append(str(v))
     result["lines"] = [
         f"org: {data.get('org') or 'unknown'}",
+        f"os: {data.get('os') or 'unknown'}",
+        f"isp: {data.get('isp') or 'unknown'}",
         f"ports: {', '.join(str(p) for p in ports[:20]) or 'none'}",
+        f"products: {', '.join(products[:10]) or 'none'}",
         f"hostnames: {', '.join(hostnames[:8]) or 'none'}",
         f"country: {data.get('country_name') or 'unknown'}",
         f"last update: {data.get('last_update') or 'unknown'}",
-        f"vulns: {', '.join(list((data.get('vulns') or {}) )[:8]) or 'none'}",
+        f"vulns: {', '.join(cves[:8]) or 'none'}",
     ]
     return result
 
@@ -1705,7 +1924,8 @@ def query_threatfox(term: str, auth_key: str, kind: str) -> dict:
 
 
 def query_urlhaus_payload(file_hash: str, auth_key: str) -> dict:
-    result = base_result("URLhaus", f"https://urlhaus.abuse.ch/browse.php?search={file_hash}")
+    """Payload lookup: this SHA-256 was observed as a malware download. Not a URL/host search."""
+    result = base_result("URLhaus (payload)", f"https://urlhaus.abuse.ch/browse.php?search={file_hash}")
     if len(file_hash) != 64:
         result["ok"] = True
         result["lines"].append("URLhaus payload search is SHA-256 only")
@@ -1726,21 +1946,25 @@ def query_urlhaus_payload(file_hash: str, auth_key: str) -> dict:
     data = body if isinstance(body, dict) else {}
     if data.get("query_status") != "ok":
         result["ok"] = True
-        result["lines"].append(f"not found on URLhaus ({data.get('query_status') or 'no result'})")
+        result["lines"].append(f"not found as URLhaus payload ({data.get('query_status') or 'no result'})")
         return result
     result["ok"] = True
     result["found"] = True
     result["family"] = data.get("signature") or ""
-    result["iocs"] = [
+    urls = [
         ("url", str(u.get("url")))
         for u in (data.get("urls") or [])
         if isinstance(u, dict) and u.get("url")
     ]
+    result["iocs"] = urls
+    n_urls = int(data.get("url_count") or len(urls) or 0)
+    result["url_count"] = n_urls
     result["lines"] = [
+        "lookup: payload (file hash seen on malware download URLs)",
         f"file type: {data.get('file_type') or 'unknown'}",
         f"signature: {data.get('signature') or 'none'}",
         f"first seen: {data.get('firstseen') or 'unknown'}",
-        f"urls: {data.get('url_count', 'n/a')}",
+        f"malware download URLs: {n_urls}",
     ]
     return result
 
@@ -2086,7 +2310,7 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
     bazaar = by.get("MalwareBazaar", {})
     ha = by.get("Hybrid Analysis", {})
     tfox = by.get("ThreatFox", {})
-    uhaus = by.get("URLhaus", {})
+    uhaus = by.get("URLhaus (payload)", {}) or by.get("URLhaus", {})
     abuse = by.get("AbuseIPDB", {})
     grey = by.get("GreyNoise", {})
     otx = by.get("OTX", {})
@@ -2129,7 +2353,7 @@ def risk_card(results: list[dict], kind: str = "hash") -> dict:
         add_signal(pts, "listed on ThreatFox" + (f" (confidence {conf})" if conf is not None else ""))
 
     if uhaus.get("found") and kind == "hash":
-        add_signal(75, "payload on URLhaus")
+        add_signal(75, "payload on URLhaus (malware download URLs)")
 
     if abuse.get("found") and isinstance(abuse.get("abuse_score"), (int, float)):
         s = int(abuse["abuse_score"])
@@ -2652,16 +2876,26 @@ def format_source(result: dict) -> str:
 def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dict:
     abuse = cfg.get("bazaar") or ""
     vt = cfg.get("vt") or ""
+    abuse_verbose = bool(cfg.get("abuseipdb_verbose", True))
 
     def job(source: str, fn, ind: str = indicator):
         return (source, cached(source, kind, ind, fn, fresh))
 
+    def take(jobs: list) -> list:
+        kept = []
+        for source, fn in jobs:
+            if not source_enabled(cfg, source):
+                say(f"[*] skip {source} (disabled in config)")
+                continue
+            kept.append((source, fn))
+        return kept
+
     pre: list[dict] = []
     pivot_line = ""
     if kind == "ip":
-        jobs = [
+        jobs = take([
             job("VirusTotal", lambda: query_vt_ip(indicator, vt)),
-            job("AbuseIPDB", lambda: query_abuseipdb(indicator, cfg.get("abuseipdb") or "")),
+            job("AbuseIPDB", lambda: query_abuseipdb(indicator, cfg.get("abuseipdb") or "", verbose=abuse_verbose)),
             job("GreyNoise", lambda: query_greynoise(indicator, cfg.get("greynoise") or "")),
             job("OTX", lambda: query_otx_ip(indicator, cfg.get("otx") or "")),
             job("Shodan", lambda: query_shodan(indicator, cfg.get("shodan") or "")),
@@ -2669,13 +2903,13 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "ip")),
             job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
             job("IPinfo", lambda: query_ipinfo(indicator, cfg.get("ipinfo") or "")),
-        ]
+        ])
         try:
             label = "IPv6" if ipaddress.ip_address(indicator).version == 6 else "IPv4"
         except ValueError:
             label = "IP"
     elif kind == "domain":
-        jobs = [
+        jobs = take([
             job("VirusTotal", lambda: query_vt_domain(indicator, vt)),
             job("URLhaus", lambda: query_urlhaus_host(indicator, abuse)),
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "domain")),
@@ -2683,10 +2917,10 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("Hybrid Analysis", lambda: query_ha_terms("domain", indicator, cfg.get("ha") or "")),
             job("URLScan", lambda: query_urlscan("domain", indicator, cfg.get("urlscan") or "")),
             job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
-        ]
+        ])
         label = "Domain"
     elif kind == "url":
-        jobs = [
+        jobs = take([
             job("VirusTotal", lambda: query_vt_url(indicator, vt)),
             job("URLhaus", lambda: query_urlhaus_url(indicator, abuse)),
             job("ThreatFox", lambda: query_threatfox(indicator, abuse, "url")),
@@ -2694,12 +2928,12 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             job("Hybrid Analysis", lambda: query_ha_terms("url", indicator, cfg.get("ha") or "")),
             job("URLScan", lambda: query_urlscan("url", indicator, cfg.get("urlscan") or "")),
             job("Pulsedive", lambda: query_pulsedive(indicator, cfg.get("pulsedive") or "")),
-        ]
+        ])
         label = "URL"
     else:
         label = classify_hash(indicator)
         q = indicator
-        if len(indicator) != 64 and vt:
+        if len(indicator) != 64 and vt and source_enabled(cfg, "VirusTotal"):
             # ThreatFox/URLhaus need SHA-256: ask VT first and pivot on the hash it returns.
             say(f"[*] {label}: asking VirusTotal first for the SHA-256...")
             pre = run_jobs([job("VirusTotal", lambda: query_virustotal(indicator, vt))])
@@ -2707,17 +2941,27 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
             if len(sha) == 64:
                 q = sha
                 pivot_line = f"pivot: SHA-256 {sha} (via VirusTotal)"
-        jobs = ([] if pre else [job("VirusTotal", lambda: query_virustotal(indicator, vt))]) + [
+        jobs = take(([] if pre else [job("VirusTotal", lambda: query_virustotal(indicator, vt))]) + [
             job("MalwareBazaar", lambda: query_bazaar(q, abuse), q),
             job("Hybrid Analysis", lambda: query_hybrid(q, cfg.get("ha") or ""), q),
             job("ThreatFox", lambda: query_threatfox(q, abuse, "hash"), q),
-            job("URLhaus", lambda: query_urlhaus_payload(q, abuse), q),
-        ]
+            job("URLhaus (payload)", lambda: query_urlhaus_payload(q, abuse), q),
+        ])
     header = f"# {indicator}\n{label} | {utc_now()}" + (f"\n{pivot_line}" if pivot_line else "")
     say("")
     say(header)
     say(f"[*] querying {len(jobs)} sources in parallel...")
     results = pre + run_jobs(jobs)
+    # Optional VT relationship pivot (extra VT calls; respects 4/min limiter).
+    if cfg.get("vt_relationships", True) and source_enabled(cfg, "VirusTotal") and vt:
+        for r in results:
+            if str(r.get("source") or "").startswith("VirusTotal") and r.get("ok"):
+                try:
+                    vt_fetch_relationships(kind, indicator, vt, r)
+                except Exception as exc:
+                    say(f"[!] VT relationships skipped: {exc}", logging.DEBUG)
+                break
+    history_add(CACHE_PATH, indicator, kind)
     blocks = [format_source(r) for r in results]
     for block in blocks:
         say("")
@@ -2788,6 +3032,7 @@ def run_lookup(indicator: str, kind: str, cfg: dict, fresh: bool = False) -> dic
         "report_path": path,
         "job_count": len(jobs),
     }
+    out["brief"] = client_brief(out)
     try:
         path = save_report(indicator, text, out)
         out["report_path"] = path

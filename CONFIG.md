@@ -73,28 +73,38 @@ Run the tool. The log (`ioc_hunter_ai_combined.log`, next to the EXE) shows `key
 - `FAIL (empty)` means no key is set. That source is skipped.
 - `FAIL (bad length)` means the key looks wrong. It may have been copied with a missing character or an extra space.
 
-## Optional: load keys from a password-protected pCloud link
+## Optional: pCloud + local overlay
 
-Instead of a local `config.json`, you can keep the same JSON file in pCloud and share it with a password-protected public link.
+You can keep a shared JSON in pCloud **and** a local `config.json`. They combine:
 
-1. Upload your filled-in JSON to pCloud, create a share link, and set a link password.
-2. Run IOC Phantom. If no `config.json` is found, a window asks for the **share link** (or just its code) and the **link password**.
-3. Both are saved in **Windows Credential Manager** (requires the `keyring` package, installed by `build.bat` / `requirements.txt`). Next runs load the keys automatically, into memory only.
+1. pCloud loads first (shared team baseline).
+2. Non-empty fields in local `config.json` **override** pCloud (personal Groq / Shodan / etc.).
+3. If pCloud is missing or unreachable, local-only is used (same as before).
 
-Change or remove them later:
+Setup:
 
-- GUI: the **Keys** button.
-- CLI: `IOC_Phantom.exe --set-pcloud` or `IOC_Phantom.exe --reset-pcloud`.
-- For scripts: the `IOC_PCLOUD_CODE` / `IOC_PCLOUD_PASSWORD` environment variables override the stored values.
+1. Upload the shared JSON to pCloud, create a password-protected share link.
+2. Run IOC Phantom and enter the link once (stored in Windows Credential Manager via `keyring`).
+3. Optionally create a local `config.json` with only the keys you want to override.
 
-When a pCloud link is stored, it is tried first. If pCloud is unreachable or refuses the password, the tool falls back to `config.json`.
+Change later:
 
-Renaming the file in pCloud doesn't break the link. Deleting and re-uploading it may create a new link, so enter the new one with **Keys**.
+- GUI: **Keys** — tabs for pCloud, local overrides, and disabled sources / daily budgets.
+- CLI: `--set-pcloud` / `--reset-pcloud`.
+- Env: `IOC_PCLOUD_CODE` / `IOC_PCLOUD_PASSWORD` override the stored link.
+
+### Extra config fields
+
+| Field | Meaning |
+|---|---|
+| `disabled_sources` | List of source names to skip, e.g. `["Shodan", "Pulsedive"]` |
+| `vt_relationships` | If `true` (default), fetch a small VT relationship pivot (extra VT calls, rate-limited) |
+| `abuseipdb_verbose` | If `true` (default), include recent AbuseIPDB report comments (not scored) |
 
 ## Free-tier limits
 
 - **VirusTotal Public API:** 4 requests per minute, 500 per day, **not for commercial use** under the ToS. For work use, get a premium key or check with your organization.
-- The other services have their own rate limits, listed on each service's site.
+- Soft daily budgets are tracked in `cache.db` (see Keys → Sources). The other services also have their own site limits.
 
 ## Key safety
 
