@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 APP_NAME = "IOC Phantom"
-APP_VERSION = "10.2"
+APP_VERSION = "10.3"
 
 import base64
 import ipaddress
@@ -27,8 +27,43 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from ioc_phantom.budgets import budget_allow, budget_record, budget_status
+from ioc_phantom.classify import (
+    DOMAIN_RE,
+    HASH_RE,
+    INTERNAL_TLDS,
+    NOT_TLDS,
+    classify_hash,
+    classify_input,
+    internal_reason,
+    is_public_ip,
+    normalize_hash,
+    parse_ip,
+    refang,
+    url_host,
+)
+from ioc_phantom.cmd_decoder import (
+    CMD_SYSTEM_PROMPT,
+    CmdAnalysis,
+    analyze_command,
+)
 from ioc_phantom.config_merge import CONFIG_JSON_FIELDS, FIELD_TO_CFG, merge_configs
 from ioc_phantom.history import history_add, history_list
+from ioc_phantom.iocs import (
+    IOC_CAP_PER_TYPE,
+    IOC_TYPE_ORDER,
+    NOISE_DOMAIN_SUFFIXES,
+    collect_iocs,
+    defang,
+    format_iocs,
+    is_noise_domain,
+    parse_ioc_row,
+    threatfox_type,
+    vt_behaviour_iocs,
+)
+from ioc_phantom.scoring import build_llm_notes, risk_card, vt_points
+
+# Back-compat for tests that call m._vt_points
+_vt_points = vt_points
 
 # One shared HTTP session: reuses TCP/TLS connections across calls to the same host.
 SESSION = requests.Session()
@@ -74,7 +109,6 @@ KEYRING_PASSWORD = "pcloud_password"
 
 
 TIMEOUT = 30
-HASH_RE = re.compile(r"^[a-fA-F0-9]{32}$|^[a-fA-F0-9]{40}$|^[a-fA-F0-9]{64}$")
 LOG = logging.getLogger("ioc_phantom")
 
 
@@ -432,15 +466,6 @@ def load_config(*, interactive: bool = True) -> dict:
 
 
 
-def classify_hash(value: str) -> str:
-    n = len(value)
-    if n == 32:
-        return "MD5"
-    if n == 40:
-        return "SHA-1"
-    return "SHA-256"
-
-
 def ts_to_str(value) -> str:
     if value is None or value == "":
         return "unknown"
@@ -525,113 +550,6 @@ def safe_post(url: str, **kwargs) -> tuple[int | None, dict | list | str | None,
         return resp.status_code, body, _http_err(resp.status_code, body)
     return resp.status_code, body, None
 
-
-
-# ---------------------------------------------------------------- input
-
-DOMAIN_RE = re.compile(
-    r"^(?=.{4,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,23}$"
-)
-INTERNAL_TLDS = {
-    "local", "lan", "internal", "corp", "home", "intranet", "localdomain", "localhost",
-    "test", "invalid", "example", "arpa", "private", "domain",
-}
-NOT_TLDS = {
-    "exe", "dll", "sys", "ps1", "bat", "cmd", "vbs", "js", "lnk", "scr", "hta", "msi", "tmp",
-    "dat", "log", "txt", "ini", "docx", "xlsx", "pdf", "doc", "xls", "jpg", "png", "py", "jar",
-}
-
-
-def refang(text: str) -> str:
-    """Undo common defanging: 1.2.3[.]4, evil(.)com, hxxp://, [://], [:]."""
-    t = text.strip().strip("\"'<>`")
-    t = re.sub(r"\[\s*\.\s*\]|\(\s*\.\s*\)|\{\s*\.\s*\}|\[dot\]|\(dot\)", ".", t, flags=re.I)
-    t = re.sub(r"\[\s*:\s*\]", ":", t)
-    t = re.sub(r"\[\s*://\s*\]", "://", t)
-    t = re.sub(r"^h(?:xx|XX|\*\*)p", "http", t)
-    return t.strip()
-
-
-def url_host(url: str) -> str:
-    rest = re.sub(r"^[a-z][a-z0-9+.-]*://", "", url, flags=re.I)
-    host = rest.split("/")[0].split("?")[0].split("#")[0]
-    host = host.rsplit("@", 1)[-1]
-    if host.startswith("["):
-        return host.split("]")[0].lstrip("[")
-    return host.split(":")[0].lower().rstrip(".")
-
-
-def parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """Parse a bare IP, IPv4:port, or [IPv6]/port. Returns None when it is not an IP."""
-    text = value.strip()
-    candidates = [text]
-    if text.startswith("[") and "]" in text:
-        candidates.insert(0, text[1:text.index("]")])
-    elif re.match(r"^[\d.]+:\d+$", text):
-        candidates.insert(0, text.split(":", 1)[0])
-    for cand in candidates:
-        try:
-            return ipaddress.ip_address(cand)
-        except ValueError:
-            continue
-    return None
-
-
-def internal_reason(host: str) -> str:
-    """Why a host must not be sent to external intel, or '' if it is fine."""
-    addr = parse_ip(host)
-    if addr is not None:
-        return "" if addr.is_global else "private/loopback/reserved IP"
-    tld = host.rsplit(".", 1)[-1]
-    if tld in INTERNAL_TLDS:
-        return f"internal TLD .{tld}"
-    return ""
-
-
-def classify_input(raw: str) -> tuple[str | None, str]:
-    """-> (kind, value) with kind in ip|hash|url|domain, or (None, error message)."""
-    t = refang(raw)
-    if not t:
-        return None, ""
-    addr = parse_ip(t)
-    if addr is not None:
-        ip_text = str(addr)
-        why = internal_reason(ip_text)
-        if why:
-            return None, f"{ip_text} is not a public IP ({why}). External intel has nothing on it - not sent."
-        return "ip", ip_text
-    h = normalize_hash(t)
-    if HASH_RE.match(h):
-        return "hash", h
-    if re.match(r"^https?://", t, flags=re.I) or (
-        "/" in t and (DOMAIN_RE.match(t.split("/")[0].lower()) or t.split("/")[0].startswith("["))
-    ):
-        url = t if re.match(r"^https?://", t, flags=re.I) else "http://" + t
-        host = url_host(url)
-        host_ok = bool(host) and (parse_ip(host) is not None or DOMAIN_RE.match(host))
-        if not host_ok:
-            return None, f"cannot read the host in URL: {t}"
-        why = internal_reason(host)
-        if why:
-            return None, f"URL host {host} is internal ({why}) - not sent."
-        return "url", url
-    # host:port from firewall / proxy logs → treat as the host
-    if ":" in t and "/" not in t and not t.startswith("["):
-        host_part, _, port_part = t.rpartition(":")
-        if port_part.isdigit():
-            d = host_part.lower().rstrip(".")
-            if DOMAIN_RE.match(d) and d.rsplit(".", 1)[-1] not in NOT_TLDS:
-                why = internal_reason(d)
-                if why:
-                    return None, f"{d} is an internal name ({why}) - not sent."
-                return "domain", d
-    d = t.lower().rstrip(".")
-    if DOMAIN_RE.match(d) and d.rsplit(".", 1)[-1] not in NOT_TLDS:
-        why = internal_reason(d)
-        if why:
-            return None, f"{d} is an internal name ({why}) - not sent."
-        return "domain", d
-    return None, "invalid input. Need MD5/SHA-1/SHA-256, IPv4/IPv6, domain or URL (defanged is fine)."
 
 
 # ---------------------------------------------------------------- cache
@@ -2159,302 +2077,6 @@ def query_urlhaus_url(url: str, auth_key: str) -> dict:
     return result
 
 
-# ---------------------------------------------------------------- IOCs
-
-# Sandbox noise: OS / CA / connectivity checks that every Windows sample touches.
-NOISE_DOMAIN_SUFFIXES = (
-    "microsoft.com", "windowsupdate.com", "msftncsi.com", "msftconnecttest.com",
-    "windows.com", "live.com", "office.com", "office365.com", "bing.com", "msn.com",
-    "digicert.com", "verisign.com", "sectigo.com", "globalsign.com", "symcb.com",
-    "symcd.com", "letsencrypt.org", "lencr.org", "godaddy.com", "entrust.net",
-    "google.com", "gstatic.com", "googleapis.com", "msedge.net", "akamaitechnologies.com",
-    "in-addr.arpa", "local", "localdomain",
-)
-IOC_TYPE_ORDER = ("url", "domain", "ip", "sha256", "sha1", "md5", "file")
-IOC_CAP_PER_TYPE = 15
-
-
-def is_noise_domain(host: str) -> bool:
-    host = host.lower().rstrip(".")
-    return any(host == d or host.endswith("." + d) for d in NOISE_DOMAIN_SUFFIXES)
-
-
-def is_public_ip(value: str) -> bool:
-    addr = parse_ip(value)
-    return bool(addr and addr.is_global)
-
-
-def vt_behaviour_iocs(data: dict) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    for item in data.get("dns_lookups") or []:
-        host = item.get("hostname") if isinstance(item, dict) else item
-        if isinstance(host, str) and host and not is_noise_domain(host):
-            out.append(("domain", host.lower()))
-    for key in ("ip_traffic", "ip_lookups"):
-        for item in data.get(key) or []:
-            ip = item.get("destination_ip") if isinstance(item, dict) else item
-            if not isinstance(ip, str) or not is_public_ip(ip):
-                continue
-            port = item.get("destination_port") if isinstance(item, dict) else None
-            out.append(("ip", f"{ip}:{port}" if port else ip))
-    for item in data.get("http_conversations") or []:
-        url = item.get("url") if isinstance(item, dict) else None
-        if isinstance(url, str) and url:
-            host = url_host(url)
-            if not is_noise_domain(host) and not (re.match(r"^[\d.]+$", host) and not is_public_ip(host)):
-                out.append(("url", url))
-    for key in ("files_dropped", "files_written"):
-        for item in data.get(key) or []:
-            if isinstance(item, dict):
-                sha = item.get("sha256")
-                if isinstance(sha, str) and len(sha) == 64:
-                    out.append(("sha256", sha.lower()))
-                path = item.get("path")
-            else:
-                path = item
-            if isinstance(path, str) and path and key == "files_dropped":
-                out.append(("file", path))
-    return out
-
-
-def threatfox_type(ioc_type: str, value: str) -> str:
-    if ioc_type.startswith("ip"):
-        return "ip"
-    if ioc_type == "domain":
-        return "domain"
-    if ioc_type == "url":
-        return "url"
-    if "sha256" in ioc_type:
-        return "sha256"
-    if "md5" in ioc_type:
-        return "md5"
-    if "sha1" in ioc_type:
-        return "sha1"
-    return "domain" if "." in value and "/" not in value else "url"
-
-
-def defang(kind: str, value: str) -> str:
-    if kind in ("ip", "domain"):
-        return value.replace(".", "[.]")
-    if kind == "url":
-        v = re.sub(r"^http", "hxxp", value, flags=re.I)
-        scheme, sep, rest = v.partition("://")
-        if not sep:
-            return value.replace(".", "[.]")
-        host, slash, path = rest.partition("/")
-        return f"{scheme}://{host.replace('.', '[.]')}{slash}{path}"
-    return value
-
-
-def collect_iocs(indicator: str, results: list[dict], also_self: tuple = ()) -> list[tuple[str, str, list[str]]]:
-    """Merge IOCs from every source, dedupe, keep which sources reported each one."""
-    merged: dict[tuple[str, str], list[str]] = {}
-    self_ids = {indicator.lower(), *(x.lower() for x in also_self if x)}
-    for r in results:
-        for kind, value in r.get("iocs") or []:
-            value = value.strip()
-            if not value or value.lower() in self_ids:
-                continue
-            if kind == "ip" and value.count(":") == 1 and value.split(":")[0].lower() in self_ids:
-                continue  # the queried IP coming back as ip:port from the sandbox
-            key = (kind, value.lower() if kind != "file" else value)
-            srcs = merged.setdefault(key, [])
-            if r["source"] not in srcs:
-                srcs.append(r["source"])
-    rows: list[tuple[str, str, list[str]]] = []
-    for kind in IOC_TYPE_ORDER:
-        of_kind = [(k[1], s) for k, s in merged.items() if k[0] == kind]
-        of_kind.sort(key=lambda x: (-len(x[1]), x[0]))  # most-corroborated first
-        rows.extend((kind, v, s) for v, s in of_kind[:IOC_CAP_PER_TYPE])
-    return rows
-
-
-def format_iocs(rows: list[tuple[str, str, list[str]]]) -> str:
-    if not rows:
-        return "IOCs: none beyond the queried indicator"
-    width = max(len(defang(k, v)) for k, v, _ in rows)
-    width = min(width, 90)
-    out = ["IOCs (defanged):"]
-    for kind, value, srcs in rows:
-        out.append(f"{kind:<7} {defang(kind, value):<{width}}  ({', '.join(srcs)})")
-    return "\n".join(out)
-
-
-
-def _vt_points(malicious: int, suspicious: int, kind: str) -> int:
-    """Detection-count tiers. A ratio hides real hits: 6/70 is not 'low'."""
-    hits = malicious + (1 if suspicious >= 3 else 0)
-    if kind == "ip":
-        tiers = ((6, 80), (3, 55), (1, 30))
-    else:
-        # hash, domain, and URL share the same engine-count tiers
-        tiers = ((15, 90), (8, 75), (4, 55), (2, 35), (1, 20))
-    for floor, points in tiers:
-        if hits >= floor:
-            return points
-    return 0
-
-
-def risk_card(results: list[dict], kind: str = "hash") -> dict:
-    """Score = strongest single signal, +5 per extra source that also flags it (cap 100).
-
-    Each source maps to 0-100 points on its own scale. Taking the max means one
-    strong source is enough (a ThreatFox or MalwareBazaar hit is never LOW), and
-    the corroboration bonus rewards several sources agreeing.
-
-    Context-only hits (clean AbuseIPDB / IPinfo / Shodan) do not force LOW — without
-    malicious signals the band stays UNKNOWN.
-    """
-    by = {r.get("source"): r for r in results}
-    vt = by.get("VirusTotal", {})
-    bazaar = by.get("MalwareBazaar", {})
-    ha = by.get("Hybrid Analysis", {})
-    tfox = by.get("ThreatFox", {})
-    uhaus = by.get("URLhaus (payload)", {}) or by.get("URLhaus", {})
-    abuse = by.get("AbuseIPDB", {})
-    grey = by.get("GreyNoise", {})
-    otx = by.get("OTX", {})
-
-    signals: list[tuple[int, str]] = []  # (points, reason)
-    notes: list[str] = []
-
-    def add_signal(pts: int, reason: str) -> None:
-        if pts >= 1:
-            signals.append((int(pts), reason))
-
-    if vt.get("engines"):
-        mal = int(vt.get("malicious") or 0)
-        sus = int(vt.get("suspicious") or 0)
-        pts = _vt_points(mal, sus, kind if kind in {"hash", "ip"} else "hash")
-        add_signal(pts, f"VT {mal}/{vt['engines']} engines")
-
-    if bazaar.get("found"):
-        add_signal(80, "listed on MalwareBazaar")
-
-    if ha.get("found"):
-        verdict = str(ha.get("verdict") or "").lower()
-        ts = ha.get("threat_score")
-        if verdict == "malicious":
-            add_signal(max(85, int(ts or 0)), "HA verdict malicious")
-        elif verdict == "suspicious":
-            add_signal(max(55, int(ts or 0)), "HA verdict suspicious")
-        elif verdict == "whitelisted":
-            notes.append("HA whitelisted")
-        elif isinstance(ts, (int, float)):
-            add_signal(int(ts), f"HA threat_score {int(ts)}")
-        mss = ha.get("max_sample_score")
-        if isinstance(mss, (int, float)) and mss >= 50:
-            pts = 60 if mss >= 70 else 35
-            add_signal(pts, f"HA: {ha.get('samples')} samples contact host (max score {int(mss)})")
-
-    if tfox.get("found"):
-        conf = tfox.get("max_confidence")
-        pts = max(75, int(conf)) if isinstance(conf, (int, float)) else 75
-        add_signal(pts, "listed on ThreatFox" + (f" (confidence {conf})" if conf is not None else ""))
-
-    if uhaus.get("found") and kind == "hash":
-        add_signal(75, "payload on URLhaus (malware download URLs)")
-
-    if abuse.get("found") and isinstance(abuse.get("abuse_score"), (int, float)):
-        s = int(abuse["abuse_score"])
-        add_signal(s, f"AbuseIPDB {s}/100")
-
-    classification = (grey.get("classification") or "").lower()
-    if grey.get("found"):
-        if classification == "malicious":
-            add_signal(80, "GreyNoise malicious")
-        elif classification == "benign" or grey.get("riot"):
-            notes.append("GreyNoise benign/RIOT (known service)")
-
-    if vt.get("sig_revoked"):
-        add_signal(60, "signing certificate revoked")
-    elif vt.get("sig_valid") and vt.get("signer"):
-        notes.append(f"validly signed by {vt['signer']}")
-
-    if by.get("Pulsedive", {}).get("found") and by["Pulsedive"].get("risk") == "none":
-        notes.append("Pulsedive risk none")
-
-    pulses = int(otx.get("pulses") or 0)
-    if otx.get("found") and pulses:
-        add_signal(60 if pulses >= 5 else 35, f"OTX {pulses} pulses")
-
-    for r in results:  # per-source signals (URLhaus host/url, new domains, ...)
-        for item in r.get("signals") or []:
-            add_signal(int(item[0]), str(item[1]))
-
-    # Context-only sources (IPinfo, clean Shodan, etc.) must not force LOW.
-    if not any(pts >= 1 for pts, _ in signals):
-        return {
-            "lines": ["SCORE: n/a (not in public intel)", "FAMILY: unknown"],
-            "notes": build_llm_notes(results, "", "", "n/a", "unknown"),
-            "score": None, "band": "UNKNOWN", "family": "", "role": "",
-            "flagged": 0, "benign_hint": notes, "reasons": notes[:],
-            "signer": "", "sig_valid": False, "sig_revoked": False,
-        }
-
-    flagged = sorted((s for s in signals if s[0] >= 30), reverse=True)
-    if flagged:
-        score = min(100, flagged[0][0] + 5 * (len(flagged) - 1))
-    else:
-        score = max((s[0] for s in signals), default=0)
-
-    if score >= 70:
-        band = "HIGH"
-    elif score >= 30:
-        band = "MEDIUM"
-    else:
-        band = "LOW"
-
-    reasons = [r for _, r in sorted(signals, reverse=True)] + notes
-
-    family = (
-        vt.get("label")
-        or ha.get("family")
-        or bazaar.get("family")
-        or tfox.get("family")
-        or uhaus.get("family")
-        or ", ".join(vt.get("families") or [])
-        or by.get("Pulsedive", {}).get("family")
-        or ""
-    )
-    roles = vt.get("categories") or []
-    role = ", ".join(roles) if roles else ""
-
-    lines = [
-        f"SCORE: {score}/100 ({band})" + (f" — {', '.join(reasons)}" if reasons else ""),
-        f"FAMILY: {family or 'unknown'}",
-    ]
-    return {
-        "lines": lines,
-        "notes": build_llm_notes(results, family, role, score, band),
-        "score": score, "band": band, "family": family, "role": role,
-        "flagged": len(flagged), "benign_hint": notes, "reasons": reasons,
-        "signer": vt.get("signer") or "", "sig_valid": bool(vt.get("sig_valid")),
-        "sig_revoked": bool(vt.get("sig_revoked")),
-    }
-
-
-def build_llm_notes(results: list[dict], family: str, role: str, score, band: str) -> str:
-    parts = [
-        f"Computed score: {score}/100 ({band})",
-        f"Family hint: {family or 'unknown'}",
-        f"Role hint: {role or 'unknown'}",
-        "",
-        "Source data:",
-    ]
-    for r in results:
-        name = r.get("source") or "source"
-        if r.get("found"):
-            parts.append(f"\n[{name}] FOUND")
-            for item in r.get("lines") or []:
-                parts.append(f"- {item}")
-        elif r.get("error"):
-            parts.append(f"\n[{name}] ERROR: {r.get('error')}")
-        else:
-            parts.append(f"\n[{name}] not found")
-    text = "\n".join(parts)
-    return text[:8000]
-
 
 def extract_nvidia_text(body: dict) -> str:
     """Answer text only. Reasoning fields (message.reasoning / reasoning_content) are the
@@ -2491,14 +2113,20 @@ SYSTEM_PROMPT = (
 
 
 def nvidia_call(
-    key: str, model: str, prompt: str, url: str = NVIDIA_URL, timeout: float = LLM_TIMEOUT
+    key: str,
+    model: str,
+    prompt: str,
+    url: str = NVIDIA_URL,
+    timeout: float = LLM_TIMEOUT,
+    *,
+    system_prompt: str | None = None,
 ) -> tuple[str | None, str]:
     payload = {
         "model": model,
         "temperature": 0.0,
         "max_tokens": 1024,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt or SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
     }
@@ -2703,6 +2331,30 @@ def nvidia_explain(notes: str, indicator: str, kind: str, cfg: dict) -> tuple[st
     return None, last
 
 
+def explain_encoded_command(raw: str, cfg: dict | None = None) -> CmdAnalysis:
+    """Decode Base64/EncodedCommand, score danger offline, optionally polish with LLM."""
+    cfg = cfg or {}
+
+    def _llm(prompt: str) -> str | None:
+        attempts = [
+            (cfg.get("groq") or "", cfg.get("groq_model") or GROQ_DEFAULT_MODEL, GROQ_URL),
+            (cfg.get("nvidia") or "", cfg.get("nvidia_model") or NVIDIA_FALLBACK_MODEL, NVIDIA_URL),
+            (cfg.get("nvidia_summary") or "", cfg.get("nvidia_summary_model") or NVIDIA_SUMMARY_MODEL, NVIDIA_URL),
+        ]
+        for key, model, url in attempts:
+            if not key:
+                continue
+            text, _status = nvidia_call(
+                key, model, prompt, url, timeout=LLM_TIMEOUT, system_prompt=CMD_SYSTEM_PROMPT,
+            )
+            if text and text.strip():
+                return text
+        return None
+
+    has_llm = any(cfg.get(k) for k in ("groq", "nvidia", "nvidia_summary", "nvidia_upgrade", "nvidia_gemma"))
+    return analyze_command(raw, llm_call=_llm if has_llm else None)
+
+
 def recommend(kind: str, verdict: dict, iocs: list) -> str:
     """Python-owned. Deterministic, so the same verdict always gets the same advice."""
     band = verdict["band"]
@@ -2846,10 +2498,6 @@ def usage() -> None:
     say("Local config.json is the fallback.")
     say(f"Log file: {LOG_PATH}")
     say("Reports go to reports/ (.md + .json)")
-
-
-def normalize_hash(raw: str) -> str:
-    return raw.strip().lower().replace("sha256:", "").replace("sha1:", "").replace("md5:", "")
 
 
 def ask_hash() -> str | None:

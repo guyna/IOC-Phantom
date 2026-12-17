@@ -1,4 +1,4 @@
-"""Desktop GUI for IOC Phantom — v10.2 dashboard layout."""
+"""Desktop GUI for IOC Phantom — v10.3 dashboard layout."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from ioc_hunter_ai_combined import (
     check_keys,
     classify_input,
     client_brief,
+    explain_encoded_command,
     find_config,
     get_pcloud_credentials,
     load_config,
@@ -36,6 +37,7 @@ from ioc_hunter_ai_combined import (
 from ioc_phantom.budgets import budget_status
 from ioc_phantom.config_merge import FIELD_TO_CFG
 from ioc_phantom.history import history_list
+from ioc_phantom.iocs import parse_ioc_row
 
 
 def _ui_font(prefer: tuple[str, ...], fallback: str) -> str:
@@ -220,6 +222,190 @@ class GuiStatusHandler(logging.Handler):
             pass
 
 
+class CmdDecoderDialog(ctk.CTkToplevel):
+    """Paste Base64 / PowerShell -EncodedCommand; get one-paragraph explain + danger score."""
+
+    def __init__(self, master: "PhantomApp") -> None:
+        super().__init__(master)
+        self.master_app = master
+        self.title(f"{APP_NAME} — CMD Decoder")
+        self.geometry("780x620")
+        self.minsize(640, 520)
+        self.configure(fg_color=UI["bg"])
+        self.transient(master)
+        self.grab_set()
+        self._busy = False
+        self._result_q: queue.Queue = queue.Queue()
+        self._last = None
+
+        sans = master._sans
+        mono = master._mono
+        pad = {"padx": 16, "pady": 8}
+
+        ctk.CTkLabel(
+            self,
+            text="Paste a Base64 / PowerShell -EncodedCommand blob (or plain cmd). Never executes.",
+            font=master._small,
+            text_color=UI["muted"],
+            wraplength=720,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", **pad)
+
+        self.input = ctk.CTkTextbox(
+            self, height=120, font=mono, fg_color=UI["panel"], border_color=UI["border"],
+            border_width=1, text_color=UI["text"], wrap="word",
+        )
+        self.input.pack(fill="x", padx=16, pady=(0, 8))
+
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(0, 8))
+        self.decode_btn = ctk.CTkButton(
+            row, text="Decode", width=100, height=32, command=self._decode,
+            fg_color=UI["accent_dim"], hover_color=UI["accent"], text_color=UI["accent_fg"],
+            font=master._sans_bold,
+        )
+        self.decode_btn.pack(side="left")
+        self.paste_btn = ctk.CTkButton(
+            row, text="Paste", width=80, height=32, command=self._paste,
+            fg_color=UI["panel_hi"], hover_color=UI["border"], text_color=UI["text"],
+            border_width=1, border_color=UI["border"], font=sans,
+        )
+        self.paste_btn.pack(side="left", padx=(8, 0))
+        self.copy_btn = ctk.CTkButton(
+            row, text="Copy result", width=100, height=32, command=self._copy,
+            fg_color=UI["panel_hi"], hover_color=UI["border"], text_color=UI["text"],
+            border_width=1, border_color=UI["border"], font=sans, state="disabled",
+        )
+        self.copy_btn.pack(side="right")
+
+        score_row = ctk.CTkFrame(self, fg_color="transparent")
+        score_row.pack(fill="x", padx=16, pady=(4, 4))
+        ctk.CTkLabel(score_row, text="DANGER", font=master._cap, text_color=UI["muted"]).pack(side="left")
+        self.score_lbl = ctk.CTkLabel(score_row, text="—", font=master._family, text_color=UI["text"])
+        self.score_lbl.pack(side="left", padx=(10, 8))
+        self.band_lbl = ctk.CTkLabel(
+            score_row, text="  —  ", font=master._sans_bold, corner_radius=6,
+            fg_color=BAND_COLORS["UNKNOWN"][0], text_color=BAND_COLORS["UNKNOWN"][1], height=26,
+        )
+        self.band_lbl.pack(side="left")
+        self.src_lbl = ctk.CTkLabel(score_row, text="", font=master._small, text_color=UI["muted"])
+        self.src_lbl.pack(side="right")
+
+        ctk.CTkLabel(self, text="DECODED COMMAND", font=master._cap, text_color=UI["muted"],
+                     anchor="w").pack(fill="x", padx=16, pady=(8, 2))
+        self.decoded = ctk.CTkTextbox(
+            self, height=140, font=mono, fg_color=UI["panel"], border_color=UI["border"],
+            border_width=1, text_color=UI["text"], wrap="word",
+        )
+        self.decoded.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        self.decoded.configure(state="disabled")
+
+        ctk.CTkLabel(self, text="EXPLANATION", font=master._cap, text_color=UI["muted"],
+                     anchor="w").pack(fill="x", padx=16, pady=(4, 2))
+        self.explain = ctk.CTkTextbox(
+            self, height=110, font=master._body, fg_color=UI["panel"], border_color=UI["border"],
+            border_width=1, text_color=UI["text"], wrap="word",
+        )
+        self.explain.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        self.explain.configure(state="disabled")
+
+        self.after(120, self._poll)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _write(self, box: ctk.CTkTextbox, text: str) -> None:
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        if text:
+            box.insert("1.0", text)
+        box.configure(state="disabled")
+
+    def _paste(self) -> None:
+        try:
+            clip = self.clipboard_get()
+        except Exception:
+            return
+        self.input.delete("1.0", "end")
+        self.input.insert("1.0", clip.strip())
+
+    def _copy(self) -> None:
+        if not self._last:
+            return
+        a = self._last
+        text = (
+            f"Danger: {a.score}/100 ({a.band})\n"
+            f"Source: {a.source}\n\n"
+            f"Decoded:\n{a.decoded}\n\n"
+            f"Explanation:\n{a.explanation}\n"
+        )
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.master_app._set_status("Copied decoder result")
+
+    def _decode(self) -> None:
+        if self._busy:
+            return
+        raw = self.input.get("1.0", "end").strip()
+        if not raw:
+            self.master_app._set_status("Paste a Base64 command first")
+            return
+        self._busy = True
+        self.decode_btn.configure(state="disabled", text="…")
+        cfg = self.master_app.cfg or {}
+        threading.Thread(target=self._run, args=(raw, cfg), daemon=True).start()
+
+    def _run(self, raw: str, cfg: dict) -> None:
+        try:
+            result = explain_encoded_command(raw, cfg)
+            self._result_q.put(("ok", result))
+        except Exception as exc:
+            self._result_q.put(("err", str(exc)))
+
+    def _apply(self, result) -> None:
+        self._last = result
+        if result.error:
+            self._write(self.decoded, "")
+            self._write(self.explain, result.error)
+            self.score_lbl.configure(text="—")
+            self.band_lbl.configure(text="  —  ", fg_color=BAND_COLORS["UNKNOWN"][0],
+                                    text_color=BAND_COLORS["UNKNOWN"][1])
+            self.src_lbl.configure(text="")
+            self.copy_btn.configure(state="disabled")
+            return
+        self._write(self.decoded, result.decoded)
+        self._write(self.explain, result.explanation)
+        band = (result.band or "LOW").upper()
+        if band not in BAND_COLORS:
+            band = "UNKNOWN"
+        bg, fg = BAND_COLORS[band]
+        self.score_lbl.configure(text=f"{result.score}/100", text_color=fg)
+        self.band_lbl.configure(text=f"  {band}  ", fg_color=bg, text_color=fg)
+        self.src_lbl.configure(text=f"explain: {result.source}")
+        self.copy_btn.configure(state="normal")
+
+    def _poll(self) -> None:
+        try:
+            while True:
+                kind, payload = self._result_q.get_nowait()
+                self._busy = False
+                self.decode_btn.configure(state="normal", text="Decode")
+                if kind == "ok":
+                    self._apply(payload)
+                else:
+                    self._write(self.explain, str(payload))
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(120, self._poll)
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+
 class KeysDialog(ctk.CTkToplevel):
     """pCloud link + local config.json editor. on_save_pcloud(code, password); on_save_local(updates)."""
 
@@ -363,9 +549,11 @@ class PhantomApp(ctk.CTk):
         self._rows: dict[str, dict] = {}
         self._selected: str | None = None
         self._dialog: KeysDialog | None = None
+        self._decoder: CmdDecoderDialog | None = None
         self._hunt_queue: list[tuple[str, str, bool]] = []
         self._history: list[str] = []
         self._last_result: dict | None = None
+        self._ioc_rows: list[tuple[str, str, str]] = []  # kind, value, display line
 
         self.status_q: queue.Queue[tuple[str, bool]] = queue.Queue()
         self.result_q: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -441,6 +629,8 @@ class PhantomApp(ctk.CTk):
         self.rescan_btn = self._ghost_btn(bar, "Rescan", self._rescan, width=76, height=38)
         self.rescan_btn.configure(state="disabled")
         self.rescan_btn.pack(side="left", padx=(0, 6))
+        self.decode_btn = self._ghost_btn(bar, "Decode", self._open_decoder, width=72, height=38)
+        self.decode_btn.pack(side="left", padx=(0, 6))
         self.keys_btn = self._ghost_btn(bar, "Keys", self._open_pcloud_dialog, width=56, height=38)
         self.keys_btn.pack(side="left")
 
@@ -560,11 +750,23 @@ class PhantomApp(ctk.CTk):
 
         ioc_bar = ctk.CTkFrame(t_ioc, fg_color="transparent")
         ioc_bar.pack(fill="x", pady=(0, 4))
-        ctk.CTkLabel(ioc_bar, text="Defanged, deduplicated, most-corroborated first", font=self._small,
-                     text_color=UI["muted"]).pack(side="left")
+        ctk.CTkLabel(
+            ioc_bar,
+            text="Defanged · click a row to Hunt it · most-corroborated first",
+            font=self._small,
+            text_color=UI["muted"],
+        ).pack(side="left")
         self._ghost_btn(ioc_bar, "Copy IOCs", self._copy_iocs, width=96, height=26).pack(side="right")
+        self.iocs_list = ctk.CTkScrollableFrame(t_ioc, fg_color=UI["bg"], corner_radius=0)
+        self.iocs_list.pack(fill="both", expand=True)
+        self.iocs_empty = ctk.CTkLabel(
+            self.iocs_list, text="Related IOCs appear here after a hunt. Click a row to hunt it.",
+            font=self._sans, text_color=UI["muted"],
+        )
+        self.iocs_empty.pack(pady=16)
+        # Keep a hidden text buffer for Copy IOCs compatibility
         self.iocs_box = self._textbox(t_ioc, self._mono, wrap="none")
-        self.iocs_box.pack(fill="both", expand=True)
+        self.iocs_box.pack_forget()
 
         self.log_box = self._textbox(t_log, ctk.CTkFont(family="Consolas", size=12), wrap="word", fg=UI["muted"])
         self.log_box.pack(fill="both", expand=True)
@@ -765,6 +967,7 @@ class PhantomApp(ctk.CTk):
         self._write_box(self.summary_box, "")
         self._write_box(self.action_box, "")
         self._write_box(self.iocs_box, "")
+        self._clear_ioc_rows()
         self._write_box(self.sources_box, "")
         self.details_title.configure(text="All sources")
         self._clear_sources()
@@ -778,6 +981,7 @@ class PhantomApp(ctk.CTk):
         self.entry.configure(state=state)
         self.skip_cache.configure(state=state)
         self.keys_btn.configure(state=state)
+        self.decode_btn.configure(state=state)
         can_rescan = ready and bool(self.last_value)
         self.rescan_btn.configure(state="normal" if can_rescan else "disabled")
         if busy:
@@ -808,6 +1012,76 @@ class PhantomApp(ctk.CTk):
             return
         self._clipboard(text)
         self._set_status(f"Copied {len(text.splitlines())} IOC lines")
+
+    def _clear_ioc_rows(self) -> None:
+        for child in self.iocs_list.winfo_children():
+            child.destroy()
+        self._ioc_rows = []
+        self.iocs_empty = ctk.CTkLabel(
+            self.iocs_list, text="Related IOCs appear here after a hunt. Click a row to hunt it.",
+            font=self._sans, text_color=UI["muted"],
+        )
+        self.iocs_empty.pack(pady=16)
+
+    def _paint_ioc_rows(self, iocs_text: str) -> None:
+        self._clear_ioc_rows()
+        lines = [ln for ln in iocs_text.splitlines() if ln.strip()]
+        if not lines or (len(lines) == 1 and lines[0].lower().startswith("none beyond")):
+            return
+        try:
+            self.iocs_empty.destroy()
+        except Exception:
+            pass
+        for line in lines:
+            parsed = parse_ioc_row(line)
+            if not parsed:
+                # Non-huntable / header — show as muted label
+                ctk.CTkLabel(
+                    self.iocs_list, text=line, font=self._mono, text_color=UI["muted"], anchor="w",
+                ).pack(fill="x", padx=6, pady=1)
+                continue
+            kind, value = parsed
+            self._ioc_rows.append((kind, value, line))
+            row = ctk.CTkFrame(self.iocs_list, fg_color=UI["panel"], corner_radius=6, height=28)
+            row.pack(fill="x", padx=4, pady=2)
+            row.pack_propagate(False)
+            kind_lbl = ctk.CTkLabel(
+                row, text=kind, width=64, font=self._cap, text_color=UI["accent"], anchor="w",
+            )
+            kind_lbl.pack(side="left", padx=(10, 6), pady=4)
+            val_lbl = ctk.CTkLabel(
+                row, text=line.split(None, 1)[-1] if " " in line else line,
+                font=self._mono, text_color=UI["text"], anchor="w",
+            )
+            val_lbl.pack(side="left", fill="x", expand=True, pady=4)
+            hunt_lbl = ctk.CTkLabel(row, text="Hunt →", font=self._small, text_color=UI["muted"])
+            hunt_lbl.pack(side="right", padx=10)
+
+            def _bind(widget, k=kind, v=value):
+                widget.bind("<Button-1>", lambda _e, kk=k, vv=v: self._hunt_related(kk, vv))
+
+            for w in (row, kind_lbl, val_lbl, hunt_lbl):
+                _bind(w)
+                try:
+                    w.configure(cursor="hand2")
+                except Exception:
+                    pass
+
+    def _hunt_related(self, kind: str, value: str) -> None:
+        if self.busy or self.cfg is None:
+            self._set_status("Busy or keys not loaded — try again in a moment")
+            return
+        self.entry.delete(0, "end")
+        self.entry.insert(0, value)
+        self.tabs.set("Source details")
+        self._set_status(f"Hunting related {kind}: {value}")
+        self._start_lookup(value, kind, bool(self.skip_cache.get()))
+
+    def _open_decoder(self) -> None:
+        if self._decoder is not None and self._decoder.winfo_exists():
+            self._decoder.lift()
+            return
+        self._decoder = CmdDecoderDialog(self)
 
     def _copy_box(self, box: ctk.CTkTextbox, empty_msg: str, ok_msg: str) -> None:
         body = box.get("1.0", "end").strip()
@@ -1042,6 +1316,7 @@ class PhantomApp(ctk.CTk):
         self._write_box(self.summary_box, summary)
         self._write_box(self.action_box, action)
         self._write_box(self.iocs_box, iocs)
+        self._paint_ioc_rows(iocs)
         n_iocs = 0 if iocs.startswith("none beyond") else len([l for l in iocs.splitlines() if l.strip()])
         try:
             self.tabs._segmented_button._buttons_dict["Related IOCs"].configure(
