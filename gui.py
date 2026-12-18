@@ -11,7 +11,7 @@ import threading
 import traceback
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
@@ -423,8 +423,8 @@ class BatchHuntDialog(ctk.CTkToplevel):
         super().__init__(master)
         self.master_app = master
         self.title(f"{APP_NAME} — Batch hunt")
-        self.geometry("920x680")
-        self.minsize(760, 560)
+        self.geometry("1180x720")
+        self.minsize(980, 600)
         self.configure(fg_color=UI["bg"])
         self.transient(master)
         self._busy = False
@@ -434,7 +434,7 @@ class BatchHuntDialog(ctk.CTkToplevel):
         self._rows: list[dict] = []
         self._results: list[dict | None] = []
         self._skipped: list[dict] = []
-        self._row_widgets: list = []
+        self._painting = False
 
         sans = master._sans
         mono = master._mono
@@ -489,14 +489,61 @@ class BatchHuntDialog(ctk.CTkToplevel):
         self.note = ctk.CTkLabel(self, text="", font=master._small, text_color=UI["muted"], anchor="w")
         self.note.pack(fill="x", padx=16, pady=(0, 4))
 
-        head = ctk.CTkFrame(self, fg_color=UI["panel"], corner_radius=6)
-        head.pack(fill="x", padx=16, pady=(0, 2))
-        for text, width in (("Indicator", 280), ("Kind", 70), ("Score", 60), ("Band", 80), ("Family", 180), ("Status", 90)):
-            ctk.CTkLabel(head, text=text, width=width, font=master._cap, text_color=UI["muted"], anchor="w").pack(
-                side="left", padx=(8, 0), pady=4)
+        table_wrap = ctk.CTkFrame(self, fg_color=UI["panel"], corner_radius=8, border_width=1, border_color=UI["border"])
+        table_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        table_wrap.grid_columnconfigure(0, weight=1)
+        table_wrap.grid_rowconfigure(0, weight=1)
 
-        self.table = ctk.CTkScrollableFrame(self, fg_color=UI["bg"], corner_radius=0)
-        self.table.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "Batch.Treeview",
+            background=UI["panel"],
+            fieldbackground=UI["panel"],
+            foreground=UI["text"],
+            rowheight=26,
+            borderwidth=0,
+            font=("Consolas", 11),
+        )
+        style.configure(
+            "Batch.Treeview.Heading",
+            background=UI["panel_hi"],
+            foreground=UI["muted"],
+            relief="flat",
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.map("Batch.Treeview", background=[("selected", UI["select"])], foreground=[("selected", UI["text"])])
+
+        cols = ("indicator", "kind", "score", "band", "family", "status")
+        self.tree = ttk.Treeview(
+            table_wrap, columns=cols, show="headings", style="Batch.Treeview", selectmode="browse",
+        )
+        headings = (
+            ("indicator", "Indicator", 520),
+            ("kind", "Kind", 80),
+            ("score", "Score", 70),
+            ("band", "Band", 90),
+            ("family", "Family", 220),
+            ("status", "Status", 90),
+        )
+        for key, title, width in headings:
+            self.tree.heading(key, text=title, anchor="w")
+            stretch = key in {"indicator", "family"}
+            self.tree.column(key, width=width, minwidth=width if key != "indicator" else 280, anchor="w", stretch=stretch)
+        yscroll = ttk.Scrollbar(table_wrap, orient="vertical", command=self.tree.yview)
+        xscroll = ttk.Scrollbar(table_wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=(6, 0))
+        yscroll.grid(row=0, column=1, sticky="ns", pady=(6, 0), padx=(0, 6))
+        xscroll.grid(row=1, column=0, sticky="ew", padx=(6, 0), pady=(0, 6))
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self.tree.tag_configure("HIGH", foreground=BAND_COLORS["HIGH"][1])
+        self.tree.tag_configure("MEDIUM", foreground=BAND_COLORS["MEDIUM"][1])
+        self.tree.tag_configure("LOW", foreground=BAND_COLORS["LOW"][1])
+        self.tree.tag_configure("UNKNOWN", foreground=BAND_COLORS["UNKNOWN"][1])
 
         self.after(120, self._poll)
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -569,40 +616,50 @@ class BatchHuntDialog(ctk.CTkToplevel):
                 self._q.put(("fail", (i, str(exc))))
         self._q.put(("finished", None))
 
+    def _score_cell(self, row: dict) -> str:
+        score = row.get("score")
+        if score not in ("", None):
+            return str(score)
+        if row.get("status") == "done":
+            return "n/a"
+        return ""
+
     def _paint_table(self) -> None:
-        for child in self.table.winfo_children():
-            child.destroy()
-        self._row_widgets = []
+        selected = self.tree.selection()
+        self._painting = True
+        self.tree.delete(*self.tree.get_children())
         for i, row in enumerate(self._rows):
-            fr = ctk.CTkFrame(self.table, fg_color=UI["panel"], corner_radius=6, height=30)
-            fr.pack(fill="x", pady=2)
-            fr.pack_propagate(False)
-            band = (row.get("band") or "").upper()
-            band_color = BAND_COLORS.get(band, (UI["panel"], UI["text"]))[1] if band in BAND_COLORS else UI["text"]
-            vals = (
-                (str(row.get("indicator") or ""), 280, UI["text"]),
-                (str(row.get("kind") or ""), 70, UI["muted"]),
-                ("" if row.get("score") in ("", None) else str(row.get("score")), 60, band_color),
-                (str(row.get("band") or ""), 80, band_color),
-                (str(row.get("family") or ""), 180, UI["text"]),
-                (str(row.get("status") or ""), 90, UI["muted"]),
+            band = str(row.get("band") or "").upper()
+            tag = band if band in BAND_COLORS else ""
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(i),
+                values=(
+                    str(row.get("indicator") or ""),
+                    str(row.get("kind") or ""),
+                    self._score_cell(row),
+                    str(row.get("band") or ""),
+                    str(row.get("family") or ""),
+                    str(row.get("status") or ""),
+                ),
+                tags=(tag,) if tag else (),
             )
-            labels = []
-            for text, width, color in vals:
-                lbl = ctk.CTkLabel(fr, text=text, width=width, font=self.master_app._mono, text_color=color, anchor="w")
-                lbl.pack(side="left", padx=(8, 0), pady=3)
-                labels.append(lbl)
-            self._row_widgets.append(fr)
+        if selected and selected[0] in self.tree.get_children():
+            self.tree.selection_set(selected[0])
+        self._painting = False
 
-            def _bind(widget, idx=i):
-                widget.bind("<Button-1>", lambda _e, n=idx: self._open_row(n))
-
-            for w in (fr, *labels):
-                _bind(w)
-                try:
-                    w.configure(cursor="hand2")
-                except Exception:
-                    pass
+    def _on_tree_select(self, _event=None) -> None:
+        if self._painting:
+            return
+        sel = self.tree.selection()
+        if not sel:
+            return
+        try:
+            idx = int(sel[0])
+        except ValueError:
+            return
+        self._open_row(idx)
 
     def _open_row(self, idx: int) -> None:
         if idx < 0 or idx >= len(self._results):
@@ -622,21 +679,48 @@ class BatchHuntDialog(ctk.CTkToplevel):
         self.clipboard_append(text)
         self.master_app._set_status("Copied batch brief")
 
+    def _export_rows(self) -> list[dict]:
+        rows = []
+        for i, row in enumerate(self._rows):
+            item = dict(row)
+            result = self._results[i] if i < len(self._results) else None
+            if isinstance(result, dict):
+                item.update(row_from_result(result, status=str(row.get("status") or "done")))
+            rows.append(item)
+        return rows
+
     def _export(self) -> None:
         if not self._rows:
             return
         REPORTS_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        csv_path = REPORTS_DIR / f"batch_{stamp}.csv"
-        md_path = REPORTS_DIR / f"batch_{stamp}.md"
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Save batch export",
+            defaultextension=".csv",
+            initialdir=str(REPORTS_DIR),
+            initialfile=f"batch_{stamp}.csv",
+            filetypes=[
+                ("CSV (Excel)", "*.csv"),
+                ("Markdown", "*.md"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            self.note.configure(text="Export cancelled.")
+            return
+        dest = Path(path)
+        rows = self._export_rows()
         try:
-            csv_path.write_text(format_batch_csv(self._rows), encoding="utf-8")
-            md_path.write_text(format_batch_markdown(self._rows, self._skipped), encoding="utf-8")
+            if dest.suffix.lower() == ".md":
+                dest.write_text(format_batch_markdown(rows, self._skipped), encoding="utf-8")
+            else:
+                dest.write_text(format_batch_csv(rows), encoding="utf-8")
         except OSError as exc:
             self.note.configure(text=f"Export failed: {exc}")
             return
-        self.note.configure(text=f"Exported {csv_path.name} and {md_path.name}")
-        self.master_app._set_status(f"Batch exported: {md_path}")
+        self.note.configure(text=f"Exported {dest.name}")
+        self.master_app._set_status(f"Batch exported: {dest}")
 
     def _poll(self) -> None:
         try:

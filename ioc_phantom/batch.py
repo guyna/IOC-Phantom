@@ -79,9 +79,81 @@ def _add_classified(
     items.append({"raw": raw, "kind": kind, "value": value, "fresh": fresh})
 
 
+def _plain_block(text: str) -> str:
+    body = str(text or "").strip()
+    for prefix in (
+        "## Summary (LLM unavailable — raw source notes)",
+        "## Summary (LLM unavailable - raw source notes)",
+        "## Summary",
+        "SUMMARY",
+        "## Recommended action",
+        "RECOMMENDED ACTION",
+    ):
+        if body.lower().startswith(prefix.lower()):
+            body = body[len(prefix):].lstrip(":\n ")
+            break
+    return " ".join(body.split())
+
+
+def source_metric_text(result: dict) -> str:
+    """Short per-source headline for batch export."""
+    name = str(result.get("source") or "source")
+    if result.get("error") and not result.get("found"):
+        return f"{name}: error ({result.get('error')})"
+    if not result.get("found"):
+        return f"{name}: not found"
+    engines = result.get("engines")
+    if isinstance(engines, int) and engines > 0:
+        mal = result.get("malicious") or 0
+        return f"{name}: {mal}/{engines}"
+    if name == "AbuseIPDB" and result.get("abuse_score") is not None:
+        return f"{name}: {result.get('abuse_score')}/100"
+    if name == "URLScan":
+        mal = result.get("malicious_scans") or 0
+        scans = result.get("scans") or 0
+        return f"{name}: {mal} malicious / {scans} scans"
+    if name == "Pulsedive" and result.get("risk"):
+        return f"{name}: {result.get('risk')}"
+    if name == "IPinfo":
+        bits = [str(result.get(k)) for k in ("asn", "org", "country") if result.get(k)]
+        return f"{name}: {', '.join(bits)}" if bits else f"{name}: found"
+    if str(name).startswith("URLhaus") and result.get("url_count") is not None:
+        return f"{name}: {result.get('url_count')} download URLs"
+    if name == "Shodan" and result.get("org"):
+        return f"{name}: {result.get('org')}"
+    for key in ("classification", "verdict", "family"):
+        val = str(result.get(key) or "").strip()
+        if val:
+            return f"{name}: {val}"
+    pulses = result.get("pulses")
+    if isinstance(pulses, int):
+        return f"{name}: {pulses} pulses"
+    return f"{name}: found"
+
+
+def format_sources(results: list[dict] | None) -> str:
+    parts = [source_metric_text(r) for r in (results or []) if isinstance(r, dict)]
+    return "; ".join(parts)
+
+
+def _vt_score(results: list[dict] | None) -> str:
+    for r in results or []:
+        if str(r.get("source") or "").startswith("VirusTotal") and r.get("engines"):
+            return f"{r.get('malicious') or 0}/{r.get('engines')}"
+    return ""
+
+
+def _abuse_score(results: list[dict] | None) -> str:
+    for r in results or []:
+        if r.get("source") == "AbuseIPDB" and r.get("abuse_score") is not None:
+            return f"{r.get('abuse_score')}/100"
+    return ""
+
+
 def row_from_result(result: dict, *, status: str = "done") -> dict:
     """Compact table row from a ``run_lookup`` payload."""
     score = result.get("score")
+    results = list(result.get("results") or [])
     return {
         "indicator": str(result.get("indicator") or ""),
         "kind": str(result.get("kind") or result.get("label") or ""),
@@ -89,6 +161,11 @@ def row_from_result(result: dict, *, status: str = "done") -> dict:
         "band": str(result.get("band") or "UNKNOWN"),
         "family": str(result.get("family") or ""),
         "status": status,
+        "vt": _vt_score(results),
+        "abuseipdb": _abuse_score(results),
+        "sources": format_sources(results),
+        "summary": _plain_block(str(result.get("summary") or "")),
+        "action": _plain_block(str(result.get("action") or "")),
         "report": str(result.get("report_path") or ""),
         "error": str(result.get("error") or ""),
     }
@@ -102,35 +179,84 @@ def pending_row(item: dict, status: str = "queued") -> dict:
         "band": "",
         "family": "",
         "status": status,
+        "vt": "",
+        "abuseipdb": "",
+        "sources": "",
+        "summary": "",
+        "action": "",
         "report": "",
         "error": "",
     }
 
 
+EXPORT_FIELDS = [
+    "indicator", "kind", "score", "band", "family", "status",
+    "vt", "abuseipdb", "sources", "summary", "action", "report", "error",
+]
+
+
 def format_batch_csv(rows: list[dict]) -> str:
     buf = io.StringIO()
-    fields = ["indicator", "kind", "score", "band", "family", "status", "report", "error"]
-    writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+    writer = csv.DictWriter(buf, fieldnames=EXPORT_FIELDS, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
     for row in rows:
-        writer.writerow({k: row.get(k, "") for k in fields})
+        out = {k: row.get(k, "") for k in EXPORT_FIELDS}
+        if out.get("score") in ("", None) and row.get("status") == "done":
+            out["score"] = "n/a"
+        writer.writerow(out)
     return buf.getvalue()
+
+
+def _md_cell(value: str) -> str:
+    return str(value or "").replace("|", "\\|").replace("\n", " ")
 
 
 def format_batch_markdown(rows: list[dict], skipped: list[dict] | None = None) -> str:
     lines = [
         "# IOC Phantom batch",
         "",
-        "| Indicator | Kind | Score | Band | Family | Status |",
-        "|---|---|---|---|---|---|",
+        "| Indicator | Kind | Score | Band | Family | Status | VT | AbuseIPDB | Sources | Summary |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         score = row.get("score")
         score_s = "n/a" if score in ("", None) else str(score)
+        summary = _md_cell(row.get("summary") or "")
+        if len(summary) > 240:
+            summary = summary[:237] + "..."
         lines.append(
-            f"| {row.get('indicator') or ''} | {row.get('kind') or ''} | {score_s} | "
-            f"{row.get('band') or ''} | {row.get('family') or ''} | {row.get('status') or ''} |"
+            "| "
+            + " | ".join(
+                [
+                    _md_cell(row.get("indicator") or ""),
+                    _md_cell(row.get("kind") or ""),
+                    score_s,
+                    _md_cell(row.get("band") or ""),
+                    _md_cell(row.get("family") or ""),
+                    _md_cell(row.get("status") or ""),
+                    _md_cell(row.get("vt") or ""),
+                    _md_cell(row.get("abuseipdb") or ""),
+                    _md_cell(row.get("sources") or ""),
+                    summary,
+                ]
+            )
+            + " |"
         )
+    for row in rows:
+        summary = str(row.get("summary") or "").strip()
+        sources = str(row.get("sources") or "").strip()
+        action = str(row.get("action") or "").strip()
+        if not (summary or sources or action):
+            continue
+        lines.extend(["", f"## {row.get('indicator')}", ""])
+        if sources:
+            lines.append(f"**Sources:** {sources}")
+            lines.append("")
+        if summary:
+            lines.append(summary)
+            lines.append("")
+        if action:
+            lines.append(f"**Action:** {action}")
     skipped = skipped or []
     if skipped:
         lines.extend(["", "## Skipped", ""])

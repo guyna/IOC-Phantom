@@ -249,12 +249,21 @@ class BatchParseTests(unittest.TestCase):
         row = row_from_result({
             "indicator": "evil.com", "kind": "domain", "score": 80, "band": "HIGH",
             "family": "emotet", "report_path": "reports/x.md",
+            "summary": "## Summary\n\nSeen on malware feeds.",
+            "action": "## Recommended action\n\nBlock the domain.",
+            "results": [
+                {"source": "VirusTotal", "found": True, "engines": 70, "malicious": 12},
+                {"source": "AbuseIPDB", "found": True, "abuse_score": 44},
+            ],
         })
         csv_text = format_batch_csv([row])
         self.assertIn("evil.com", csv_text)
         self.assertIn("HIGH", csv_text)
+        self.assertIn("12/70", csv_text)
+        self.assertIn("Seen on malware feeds.", csv_text)
         md = format_batch_markdown([row], [{"line": "nope", "error": "invalid"}])
         self.assertIn("| evil.com |", md)
+        self.assertIn("Seen on malware feeds.", md)
         self.assertIn("`nope`", md)
 
     def test_cli_file_expand(self):
