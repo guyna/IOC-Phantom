@@ -136,20 +136,6 @@ def format_sources(results: list[dict] | None) -> str:
     return "; ".join(parts)
 
 
-def _vt_score(results: list[dict] | None) -> str:
-    for r in results or []:
-        if str(r.get("source") or "").startswith("VirusTotal") and r.get("engines"):
-            return f"{r.get('malicious') or 0}/{r.get('engines')}"
-    return ""
-
-
-def _abuse_score(results: list[dict] | None) -> str:
-    for r in results or []:
-        if r.get("source") == "AbuseIPDB" and r.get("abuse_score") is not None:
-            return f"{r.get('abuse_score')}/100"
-    return ""
-
-
 def row_from_result(result: dict, *, status: str = "done") -> dict:
     """Compact table row from a ``run_lookup`` payload."""
     score = result.get("score")
@@ -161,8 +147,6 @@ def row_from_result(result: dict, *, status: str = "done") -> dict:
         "band": str(result.get("band") or "UNKNOWN"),
         "family": str(result.get("family") or ""),
         "status": status,
-        "vt": _vt_score(results),
-        "abuseipdb": _abuse_score(results),
         "sources": format_sources(results),
         "summary": _plain_block(str(result.get("summary") or "")),
         "action": _plain_block(str(result.get("action") or "")),
@@ -179,8 +163,6 @@ def pending_row(item: dict, status: str = "queued") -> dict:
         "band": "",
         "family": "",
         "status": status,
-        "vt": "",
-        "abuseipdb": "",
         "sources": "",
         "summary": "",
         "action": "",
@@ -191,7 +173,7 @@ def pending_row(item: dict, status: str = "queued") -> dict:
 
 EXPORT_FIELDS = [
     "indicator", "kind", "score", "band", "family", "status",
-    "vt", "abuseipdb", "sources", "summary", "action", "report", "error",
+    "sources", "summary", "action", "report", "error",
 ]
 
 
@@ -215,8 +197,8 @@ def format_batch_markdown(rows: list[dict], skipped: list[dict] | None = None) -
     lines = [
         "# IOC Phantom batch",
         "",
-        "| Indicator | Kind | Score | Band | Family | Status | VT | AbuseIPDB | Sources | Summary |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Indicator | Kind | Score | Band | Family | Status | Sources | Summary |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         score = row.get("score")
@@ -234,8 +216,6 @@ def format_batch_markdown(rows: list[dict], skipped: list[dict] | None = None) -
                     _md_cell(row.get("band") or ""),
                     _md_cell(row.get("family") or ""),
                     _md_cell(row.get("status") or ""),
-                    _md_cell(row.get("vt") or ""),
-                    _md_cell(row.get("abuseipdb") or ""),
                     _md_cell(row.get("sources") or ""),
                     summary,
                 ]

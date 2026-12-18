@@ -56,7 +56,7 @@ Log file: `ioc_hunter_ai_combined.log` next to the EXE.
 - Click a source for details. Use the **copy** control on VirusTotal / AbuseIPDB rows (click alone does not overwrite the clipboard).
 - **Copy** on the summary / action panels; **Copy IOCs** in the Related IOCs tab; **click a Related IOC row** to hunt it.
 - **Decode** opens the CMD / PowerShell Base64 decoder (offline rules + optional LLM paragraph + danger score). Never executes the command.
-- **Batch** hunts many IOCs (one per line, max 50). Table shows score/band; click a row to open that result. **Stop** finishes the current hunt then skips the rest. **Export** asks where to save CSV or markdown, including source metrics (VT, AbuseIPDB, …) and the hunt summary.
+- **Batch** hunts many IOCs (one per line, max 50). Table shows score/band; click a row to open that result. **Stop** finishes the current hunt then skips the rest. **Export** asks where to save CSV or markdown, including the sources column (what each service found) and the hunt summary.
 - **Paste & Hunt** pastes the clipboard and runs. A multi-line paste opens the Batch window.
 - **Recent** re-hunts a previous indicator (persisted); **Copy brief** pastes a ticket-ready summary; **Reports folder** opens saved `.md` / `.json` reports.
 - **Keys** edits pCloud, local overrides, and disabled sources / daily budgets.
