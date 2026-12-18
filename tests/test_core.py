@@ -208,3 +208,65 @@ class ParseIocRowTests(unittest.TestCase):
 
         self.assertIsNone(parse_ioc_row("IOCs (defanged):"))
         self.assertIsNone(parse_ioc_row("file    C:\\Windows\\Temp\\a.exe  (VT)"))
+
+
+class BatchParseTests(unittest.TestCase):
+    def test_mixed_lines_dedupe_and_skip(self):
+        from ioc_phantom.batch import parse_batch_text
+
+        parsed = parse_batch_text(
+            "\n".join([
+                "# ticket 12",
+                "8.8.8.8",
+                "1.2.3[.]4",
+                "evil[.]com",
+                "not an ioc",
+                "8.8.8.8",
+                "!9.9.9.9",
+            ])
+        )
+        values = [(i["kind"], i["value"], i["fresh"]) for i in parsed["items"]]
+        self.assertEqual(values[0], ("ip", "8.8.8.8", False))
+        self.assertEqual(values[1], ("ip", "1.2.3.4", False))
+        self.assertEqual(values[2], ("domain", "evil.com", False))
+        self.assertEqual(values[3], ("ip", "9.9.9.9", True))
+        self.assertEqual(len(parsed["items"]), 4)
+        self.assertEqual(len(parsed["skipped"]), 1)
+
+    def test_cap(self):
+        from ioc_phantom.batch import parse_batch_text
+
+        parsed = parse_batch_text("\n".join(["8.8.8.8", "1.1.1.1", "9.9.9.9"]), cap=2)
+        self.assertEqual(len(parsed["items"]), 2)
+        self.assertEqual(parsed["truncated"], 1)
+        private = parse_batch_text("10.0.0.1\n192.168.1.1")
+        self.assertEqual(private["items"], [])
+        self.assertEqual(len(private["skipped"]), 2)
+
+    def test_csv_and_markdown(self):
+        from ioc_phantom.batch import format_batch_csv, format_batch_markdown, row_from_result
+
+        row = row_from_result({
+            "indicator": "evil.com", "kind": "domain", "score": 80, "band": "HIGH",
+            "family": "emotet", "report_path": "reports/x.md",
+        })
+        csv_text = format_batch_csv([row])
+        self.assertIn("evil.com", csv_text)
+        self.assertIn("HIGH", csv_text)
+        md = format_batch_markdown([row], [{"line": "nope", "error": "invalid"}])
+        self.assertIn("| evil.com |", md)
+        self.assertIn("`nope`", md)
+
+    def test_cli_file_expand(self):
+        import tempfile
+        from pathlib import Path
+        from ioc_phantom.batch import expand_cli_args
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "iocs.txt"
+            path.write_text("8.8.8.8\n# skip\nevil.com\n", encoding="utf-8")
+            lines, notes = expand_cli_args(["--cli", str(path)])
+            self.assertEqual(lines, ["8.8.8.8", "evil.com"])
+            self.assertTrue(any("loaded" in n for n in notes))
+            lines2, _ = expand_cli_args(["--file", str(path), "1.1.1.1"])
+            self.assertEqual(lines2, ["8.8.8.8", "evil.com", "1.1.1.1"])

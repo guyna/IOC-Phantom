@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 APP_NAME = "IOC Phantom"
-APP_VERSION = "10.3"
+APP_VERSION = "10.4"
 
 import base64
 import ipaddress
@@ -26,6 +26,7 @@ from pathlib import Path
 import requests
 from requests.adapters import HTTPAdapter
 
+from ioc_phantom.batch import BATCH_CAP, expand_cli_args, parse_batch_text
 from ioc_phantom.budgets import budget_allow, budget_record, budget_status
 from ioc_phantom.classify import (
     DOMAIN_RE,
@@ -2484,6 +2485,8 @@ def usage() -> None:
     say("Usage:")
     say("  IOC_Phantom.exe")
     say("  IOC_Phantom.exe <IOC> [<IOC> ...]      (MD5|SHA1|SHA256|IPv4|IPv6|domain|URL)")
+    say("  IOC_Phantom.exe list.txt                 (one IOC per line; # comments OK)")
+    say("  IOC_Phantom.exe --file list.txt")
     say("  python ioc_hunter_ai_combined.py <MD5|SHA1|SHA256|IPv4|IPv6|domain|URL>")
     say("  python ioc_hunter_ai_combined.py --gui")
     say("  python ioc_hunter_ai_combined.py --cli")
@@ -2893,14 +2896,24 @@ def run_cli(argv: list[str]) -> int:
         say(f"[!] API check skipped: {exc}")
 
     code = 0
-    ioc_args = [a for a in argv[1:] if a not in {"--cli", "--gui", "--set-pcloud", "--reset-pcloud"}]
-    for i, arg in enumerate(ioc_args, 1):
-        if len(ioc_args) > 1:
-            say(f"\n[*] batch {i}/{len(ioc_args)}: {arg}")
-        code = max(code, process_raw(arg, cfg) or 0)
+    ioc_args, load_notes = expand_cli_args(argv[1:])
+    for note in load_notes:
+        say(f"[*] {note}")
+    parsed = parse_batch_text("\n".join(ioc_args), cap=BATCH_CAP)
+    for skip in parsed["skipped"]:
+        say(f"[!] skipped {skip['line']}: {skip['error']}")
+        code = max(code, 2)
+    if parsed["truncated"]:
+        say(f"[!] batch capped at {BATCH_CAP}; {parsed['truncated']} extra IOC(s) not hunted")
+    items = parsed["items"]
+    for i, item in enumerate(items, 1):
+        if len(items) > 1:
+            say(f"\n[*] batch {i}/{len(items)}: {item['value']}")
+        token = ("!" if item.get("fresh") else "") + item["value"]
+        code = max(code, process_raw(token, cfg) or 0)
 
     # Batch mode: exit after argv IOCs so scripts / README examples do not hang.
-    if ioc_args:
+    if ioc_args or load_notes:
         return code
 
     while True:

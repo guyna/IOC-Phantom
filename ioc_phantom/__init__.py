@@ -1,5 +1,6 @@
 """IOC Phantom helpers (config merge, budgets, history, classify, scoring, CMD decoder)."""
 
+from ioc_phantom.batch import parse_batch_text
 from ioc_phantom.budgets import budget_allow, budget_record, budget_status
 from ioc_phantom.classify import classify_input, normalize_hash, refang
 from ioc_phantom.cmd_decoder import analyze_command
@@ -27,4 +28,5 @@ __all__ = [
     "parse_ioc_row",
     "risk_card",
     "vt_points",
+    "parse_batch_text",
 ]

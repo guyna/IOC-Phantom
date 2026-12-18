@@ -33,6 +33,8 @@ Double-click the EXE to open the GUI.
 CMD with one or more IOCs (CLI, no window — exits after the batch):
 ```bat
 IOC_Phantom.exe 3a2b...64chars 185.220.101.34 evil[.]com
+IOC_Phantom.exe list.txt
+IOC_Phantom.exe --file list.txt
 ```
 
 Explicit GUI / CLI:
@@ -54,7 +56,8 @@ Log file: `ioc_hunter_ai_combined.log` next to the EXE.
 - Click a source for details. Use the **copy** control on VirusTotal / AbuseIPDB rows (click alone does not overwrite the clipboard).
 - **Copy** on the summary / action panels; **Copy IOCs** in the Related IOCs tab; **click a Related IOC row** to hunt it.
 - **Decode** opens the CMD / PowerShell Base64 decoder (offline rules + optional LLM paragraph + danger score). Never executes the command.
-- **Paste & Hunt** pastes the clipboard and runs. Multi-line paste queues a batch.
+- **Batch** hunts many IOCs (one per line, max 50). Table shows score/band; click a row to open that result. **Stop** finishes the current hunt then skips the rest. **Export** writes CSV + markdown under `reports/`.
+- **Paste & Hunt** pastes the clipboard and runs. A multi-line paste opens the Batch window.
 - **Recent** re-hunts a previous indicator (persisted); **Copy brief** pastes a ticket-ready summary; **Reports folder** opens saved `.md` / `.json` reports.
 - **Keys** edits pCloud, local overrides, and disabled sources / daily budgets.
 - `host:port` (e.g. `evil.com:443`) is treated as the host.

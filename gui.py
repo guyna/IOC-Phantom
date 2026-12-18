@@ -1,4 +1,4 @@
-"""Desktop GUI for IOC Phantom — v10.3 dashboard layout."""
+"""Desktop GUI for IOC Phantom — v10.4 dashboard layout."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import traceback
+from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox
 
@@ -33,6 +34,15 @@ from ioc_hunter_ai_combined import (
     run_lookup,
     save_local_config_fields,
     save_pcloud_credentials,
+)
+from ioc_phantom.batch import (
+    BATCH_CAP,
+    combined_brief,
+    format_batch_csv,
+    format_batch_markdown,
+    parse_batch_text,
+    pending_row,
+    row_from_result,
 )
 from ioc_phantom.budgets import budget_status
 from ioc_phantom.config_merge import FIELD_TO_CFG
@@ -406,6 +416,279 @@ class CmdDecoderDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class BatchHuntDialog(ctk.CTkToplevel):
+    """Paste many IOCs, hunt them one by one, keep a results table."""
+
+    def __init__(self, master: "PhantomApp", initial: str = "") -> None:
+        super().__init__(master)
+        self.master_app = master
+        self.title(f"{APP_NAME} — Batch hunt")
+        self.geometry("920x680")
+        self.minsize(760, 560)
+        self.configure(fg_color=UI["bg"])
+        self.transient(master)
+        self._busy = False
+        self._stop = False
+        self._close_when_done = False
+        self._q: queue.Queue = queue.Queue()
+        self._rows: list[dict] = []
+        self._results: list[dict | None] = []
+        self._skipped: list[dict] = []
+        self._row_widgets: list = []
+
+        sans = master._sans
+        mono = master._mono
+
+        ctk.CTkLabel(
+            self,
+            text=f"One IOC per line (defanged OK). Max {BATCH_CAP} per run. Hunts stay sequential so VT limits hold. Click a finished row to open it on the main dashboard.",
+            font=master._small, text_color=UI["muted"], wraplength=880, justify="left", anchor="w",
+        ).pack(fill="x", padx=16, pady=(12, 6))
+
+        self.input = ctk.CTkTextbox(
+            self, height=120, font=mono, fg_color=UI["panel"], border_color=UI["border"],
+            border_width=1, text_color=UI["text"], wrap="none",
+        )
+        self.input.pack(fill="x", padx=16, pady=(0, 8))
+        if initial:
+            self.input.insert("1.0", initial)
+
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(0, 8))
+        self.hunt_btn = ctk.CTkButton(
+            row, text="Hunt batch", width=110, height=32, command=self._start,
+            fg_color=UI["accent_dim"], hover_color=UI["accent"], text_color=UI["accent_fg"],
+            font=master._sans_bold,
+        )
+        self.hunt_btn.pack(side="left")
+        self.paste_btn = ctk.CTkButton(
+            row, text="Paste", width=80, height=32, command=self._paste,
+            fg_color=UI["panel_hi"], hover_color=UI["border"], text_color=UI["text"],
+            border_width=1, border_color=UI["border"], font=sans,
+        )
+        self.paste_btn.pack(side="left", padx=(8, 0))
+        self.stop_btn = ctk.CTkButton(
+            row, text="Stop", width=80, height=32, command=self._request_stop, state="disabled",
+            fg_color=UI["panel_hi"], hover_color=UI["border"], text_color=UI["text"],
+            border_width=1, border_color=UI["border"], font=sans,
+        )
+        self.stop_btn.pack(side="left", padx=(8, 0))
+        self.export_btn = ctk.CTkButton(
+            row, text="Export", width=80, height=32, command=self._export, state="disabled",
+            fg_color=UI["panel_hi"], hover_color=UI["border"], text_color=UI["text"],
+            border_width=1, border_color=UI["border"], font=sans,
+        )
+        self.export_btn.pack(side="right")
+        self.brief_btn = ctk.CTkButton(
+            row, text="Copy brief", width=100, height=32, command=self._copy_brief, state="disabled",
+            fg_color=UI["panel_hi"], hover_color=UI["border"], text_color=UI["text"],
+            border_width=1, border_color=UI["border"], font=sans,
+        )
+        self.brief_btn.pack(side="right", padx=(0, 8))
+
+        self.note = ctk.CTkLabel(self, text="", font=master._small, text_color=UI["muted"], anchor="w")
+        self.note.pack(fill="x", padx=16, pady=(0, 4))
+
+        head = ctk.CTkFrame(self, fg_color=UI["panel"], corner_radius=6)
+        head.pack(fill="x", padx=16, pady=(0, 2))
+        for text, width in (("Indicator", 280), ("Kind", 70), ("Score", 60), ("Band", 80), ("Family", 180), ("Status", 90)):
+            ctk.CTkLabel(head, text=text, width=width, font=master._cap, text_color=UI["muted"], anchor="w").pack(
+                side="left", padx=(8, 0), pady=4)
+
+        self.table = ctk.CTkScrollableFrame(self, fg_color=UI["bg"], corner_radius=0)
+        self.table.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+
+        self.after(120, self._poll)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _paste(self) -> None:
+        try:
+            clip = self.clipboard_get()
+        except Exception:
+            return
+        self.input.delete("1.0", "end")
+        self.input.insert("1.0", clip.strip())
+
+    def _set_running(self, running: bool) -> None:
+        self._busy = running
+        self.hunt_btn.configure(state="disabled" if running else "normal")
+        self.paste_btn.configure(state="disabled" if running else "normal")
+        self.input.configure(state="disabled" if running else "normal")
+        self.stop_btn.configure(state="normal" if running else "disabled")
+        ready = (not running) and any(r.get("status") == "done" for r in self._rows)
+        self.export_btn.configure(state="normal" if ready or (self._rows and not running) else "disabled")
+        self.brief_btn.configure(state="normal" if ready else "disabled")
+
+    def _start(self) -> None:
+        if self._busy:
+            return
+        if self.master_app.cfg is None:
+            self.note.configure(text="Keys are not loaded yet.")
+            return
+        if self.master_app.busy:
+            self.note.configure(text="Main hunt is still running. Wait, then start the batch.")
+            return
+        parsed = parse_batch_text(self.input.get("1.0", "end"))
+        items = parsed["items"]
+        self._skipped = parsed["skipped"]
+        notes = []
+        if parsed["truncated"]:
+            notes.append(f"Capped at {BATCH_CAP}; {parsed['truncated']} extra IOC(s) not queued.")
+        if self._skipped:
+            notes.append(f"Skipped {len(self._skipped)} invalid line(s).")
+        if not items:
+            self.note.configure(text="No valid IOCs to hunt." + ((" " + " ".join(notes)) if notes else ""))
+            return
+        self.note.configure(text=" ".join(notes) if notes else f"Hunting {len(items)} IOC(s)…")
+        self._rows = [pending_row(it, "queued") for it in items]
+        self._results = [None] * len(items)
+        self._paint_table()
+        self._stop = False
+        self._set_running(True)
+        self.master_app._set_busy(True)
+        fresh_all = bool(self.master_app.skip_cache.get())
+        cfg = self.master_app.cfg or {}
+        threading.Thread(target=self._run, args=(items, cfg, fresh_all), daemon=True).start()
+
+    def _request_stop(self) -> None:
+        self._stop = True
+        self.note.configure(text="Stopping after the current hunt…")
+        self.stop_btn.configure(state="disabled")
+
+    def _run(self, items: list[dict], cfg: dict, fresh_all: bool) -> None:
+        for i, item in enumerate(items):
+            if self._stop:
+                self._q.put(("skip_rest", i))
+                break
+            self._q.put(("running", i))
+            try:
+                result = run_lookup(item["value"], item["kind"], cfg, fresh_all or bool(item.get("fresh")))
+                self._q.put(("done", (i, result)))
+            except Exception as exc:
+                LOG.exception("batch hunt failed")
+                self._q.put(("fail", (i, str(exc))))
+        self._q.put(("finished", None))
+
+    def _paint_table(self) -> None:
+        for child in self.table.winfo_children():
+            child.destroy()
+        self._row_widgets = []
+        for i, row in enumerate(self._rows):
+            fr = ctk.CTkFrame(self.table, fg_color=UI["panel"], corner_radius=6, height=30)
+            fr.pack(fill="x", pady=2)
+            fr.pack_propagate(False)
+            band = (row.get("band") or "").upper()
+            band_color = BAND_COLORS.get(band, (UI["panel"], UI["text"]))[1] if band in BAND_COLORS else UI["text"]
+            vals = (
+                (str(row.get("indicator") or ""), 280, UI["text"]),
+                (str(row.get("kind") or ""), 70, UI["muted"]),
+                ("" if row.get("score") in ("", None) else str(row.get("score")), 60, band_color),
+                (str(row.get("band") or ""), 80, band_color),
+                (str(row.get("family") or ""), 180, UI["text"]),
+                (str(row.get("status") or ""), 90, UI["muted"]),
+            )
+            labels = []
+            for text, width, color in vals:
+                lbl = ctk.CTkLabel(fr, text=text, width=width, font=self.master_app._mono, text_color=color, anchor="w")
+                lbl.pack(side="left", padx=(8, 0), pady=3)
+                labels.append(lbl)
+            self._row_widgets.append(fr)
+
+            def _bind(widget, idx=i):
+                widget.bind("<Button-1>", lambda _e, n=idx: self._open_row(n))
+
+            for w in (fr, *labels):
+                _bind(w)
+                try:
+                    w.configure(cursor="hand2")
+                except Exception:
+                    pass
+
+    def _open_row(self, idx: int) -> None:
+        if idx < 0 or idx >= len(self._results):
+            return
+        result = self._results[idx]
+        if not isinstance(result, dict):
+            return
+        self.master_app._apply_lookup(result)
+        self.master_app.entry.delete(0, "end")
+        self.master_app.entry.insert(0, str(result.get("indicator") or ""))
+        self.master_app._set_status(f"Opened batch result: {result.get('indicator')}")
+
+    def _copy_brief(self) -> None:
+        finished = [r for r in self._results if isinstance(r, dict)]
+        text = combined_brief(self._rows, finished)
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.master_app._set_status("Copied batch brief")
+
+    def _export(self) -> None:
+        if not self._rows:
+            return
+        REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        csv_path = REPORTS_DIR / f"batch_{stamp}.csv"
+        md_path = REPORTS_DIR / f"batch_{stamp}.md"
+        try:
+            csv_path.write_text(format_batch_csv(self._rows), encoding="utf-8")
+            md_path.write_text(format_batch_markdown(self._rows, self._skipped), encoding="utf-8")
+        except OSError as exc:
+            self.note.configure(text=f"Export failed: {exc}")
+            return
+        self.note.configure(text=f"Exported {csv_path.name} and {md_path.name}")
+        self.master_app._set_status(f"Batch exported: {md_path}")
+
+    def _poll(self) -> None:
+        try:
+            while True:
+                kind, payload = self._q.get_nowait()
+                if kind == "running":
+                    i = int(payload)
+                    if 0 <= i < len(self._rows):
+                        self._rows[i]["status"] = "hunting"
+                        self._paint_table()
+                        self.note.configure(text=f"Hunting {i + 1}/{len(self._rows)}: {self._rows[i]['indicator']}")
+                elif kind == "done":
+                    i, result = payload
+                    self._results[i] = result
+                    self._rows[i] = row_from_result(result, status="done")
+                    self._paint_table()
+                    if isinstance(result, dict):
+                        self.master_app._apply_lookup(result)
+                elif kind == "fail":
+                    i, err = payload
+                    self._rows[i]["status"] = "error"
+                    self._rows[i]["error"] = err
+                    self._paint_table()
+                elif kind == "skip_rest":
+                    start = int(payload)
+                    for j in range(start, len(self._rows)):
+                        if self._rows[j]["status"] in {"queued", "hunting"}:
+                            self._rows[j]["status"] = "stopped"
+                    self._paint_table()
+                elif kind == "finished":
+                    self._set_running(False)
+                    self.master_app._set_busy(False)
+                    done = sum(1 for r in self._rows if r.get("status") == "done")
+                    self.note.configure(text=f"Batch finished: {done}/{len(self._rows)} hunted.")
+                    self.export_btn.configure(state="normal" if self._rows else "disabled")
+                    self.brief_btn.configure(state="normal" if done else "disabled")
+                    if self._close_when_done:
+                        self.destroy()
+                        return
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(120, self._poll)
+
+    def _close(self) -> None:
+        if self._busy:
+            self._close_when_done = True
+            self._request_stop()
+            return
+        self.destroy()
+
+
 class KeysDialog(ctk.CTkToplevel):
     """pCloud link + local config.json editor. on_save_pcloud(code, password); on_save_local(updates)."""
 
@@ -550,6 +833,7 @@ class PhantomApp(ctk.CTk):
         self._selected: str | None = None
         self._dialog: KeysDialog | None = None
         self._decoder: CmdDecoderDialog | None = None
+        self._batch: BatchHuntDialog | None = None
         self._hunt_queue: list[tuple[str, str, bool]] = []
         self._history: list[str] = []
         self._last_result: dict | None = None
@@ -606,7 +890,7 @@ class PhantomApp(ctk.CTk):
         self.history.configure(state="disabled")
 
         self.entry = ctk.CTkEntry(
-            bar, placeholder_text="Paste hash / IP / domain / URL (defanged OK; multi-line = batch)", height=38, font=self._mono,
+            bar, placeholder_text="Paste hash / IP / domain / URL (defanged OK)", height=38, font=self._mono,
             fg_color=UI["bg"], border_color=UI["border"], text_color=UI["text"], placeholder_text_color=UI["muted"],
         )
         self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -631,6 +915,8 @@ class PhantomApp(ctk.CTk):
         self.rescan_btn.pack(side="left", padx=(0, 6))
         self.decode_btn = self._ghost_btn(bar, "Decode", self._open_decoder, width=72, height=38)
         self.decode_btn.pack(side="left", padx=(0, 6))
+        self.batch_btn = self._ghost_btn(bar, "Batch", self._open_batch, width=64, height=38)
+        self.batch_btn.pack(side="left", padx=(0, 6))
         self.keys_btn = self._ghost_btn(bar, "Keys", self._open_pcloud_dialog, width=56, height=38)
         self.keys_btn.pack(side="left")
 
@@ -982,6 +1268,7 @@ class PhantomApp(ctk.CTk):
         self.skip_cache.configure(state=state)
         self.keys_btn.configure(state=state)
         self.decode_btn.configure(state=state)
+        self.batch_btn.configure(state=state)
         can_rescan = ready and bool(self.last_value)
         self.rescan_btn.configure(state="normal" if can_rescan else "disabled")
         if busy:
@@ -1001,8 +1288,12 @@ class PhantomApp(ctk.CTk):
         if not clip:
             self._set_status("Clipboard is empty")
             return
+        lines = [ln.strip() for ln in clip.splitlines() if ln.strip()]
+        if len(lines) > 1:
+            self._open_batch(clip)
+            return
         self.entry.delete(0, "end")
-        self.entry.insert(0, clip.splitlines()[0].strip())
+        self.entry.insert(0, lines[0] if lines else clip)
         self._hunt()
 
     def _copy_iocs(self) -> None:
@@ -1082,6 +1373,15 @@ class PhantomApp(ctk.CTk):
             self._decoder.lift()
             return
         self._decoder = CmdDecoderDialog(self)
+
+    def _open_batch(self, initial: str = "") -> None:
+        if self._batch is not None and self._batch.winfo_exists():
+            self._batch.lift()
+            if initial:
+                self._batch.input.delete("1.0", "end")
+                self._batch.input.insert("1.0", initial)
+            return
+        self._batch = BatchHuntDialog(self, initial=initial)
 
     def _copy_box(self, box: ctk.CTkTextbox, empty_msg: str, ok_msg: str) -> None:
         body = box.get("1.0", "end").strip()
