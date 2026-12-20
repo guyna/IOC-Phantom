@@ -203,8 +203,12 @@ def copy_snippet(result: dict, indicator: str = "") -> str:
             key, sep, val = str(line).partition(":")
             if not sep:
                 continue
-            label = ABUSE_FIELDS.get(key.strip().lower(), key.strip().title())
-            rows.append((label, val.strip()))
+            field = key.strip().lower()
+            # Verbose recent-report headers and dated lines stay in the details
+            # pane. Copy keeps the original field table only.
+            if field not in ABUSE_FIELDS:
+                continue
+            rows.append((ABUSE_FIELDS[field], val.strip()))
         if not rows:
             return ""
         out = ["| Field | Value |", "|---|---|"]

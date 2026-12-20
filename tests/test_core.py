@@ -282,3 +282,63 @@ class BatchParseTests(unittest.TestCase):
             self.assertTrue(any("loaded" in n for n in notes))
             lines2, _ = expand_cli_args(["--file", str(path), "1.1.1.1"])
             self.assertEqual(lines2, ["8.8.8.8", "evil.com", "1.1.1.1"])
+
+
+class AbuseIpdbCopyTests(unittest.TestCase):
+    def test_copy_keeps_original_field_table_only(self):
+        try:
+            from gui import copy_snippet
+        except Exception as exc:  # pragma: no cover - GUI deps missing
+            self.skipTest(f"gui import failed: {exc}")
+
+        result = {
+            "source": "AbuseIPDB",
+            "found": True,
+            "lines": [
+                "confidence: 80/100",
+                "reports: 12",
+                "country: IL",
+                "isp: Example ISP",
+                "usage: Data Center/Web Hosting/Transit",
+                "domain: example.net",
+                "recent reports (up to 2):",
+                "  2026-12-01T10:11:12+00:00 | cats [18] | scanning",
+                "  2026-12-02T08:00:00+00:00 | cats [14] | brute force",
+            ],
+        }
+        text = copy_snippet(result, "81.199.248.35")
+        self.assertEqual(
+            text,
+            "\n".join(
+                [
+                    "| Field | Value |",
+                    "|---|---|",
+                    "| IP Address | 81.199.248.35 |",
+                    "| Abuse Confidence | 80/100 |",
+                    "| Total Reports | 12 |",
+                    "| Country | IL |",
+                    "| ISP | Example ISP |",
+                    "| Usage Type | Data Center/Web Hosting/Transit |",
+                    "| Domain | example.net |",
+                ]
+            ),
+        )
+        self.assertNotIn("Recent Reports", text)
+        self.assertNotIn("recent reports", text.lower())
+        self.assertNotIn("2026-12-01", text)
+        self.assertNotIn("scanning", text)
+
+    def test_virustotal_copy_is_unchanged(self):
+        try:
+            from gui import copy_snippet
+        except Exception as exc:  # pragma: no cover - GUI deps missing
+            self.skipTest(f"gui import failed: {exc}")
+
+        self.assertEqual(
+            copy_snippet({"source": "VirusTotal", "found": True, "engines": 70, "malicious": 12}),
+            "VT Score: 12/70",
+        )
+        self.assertEqual(
+            copy_snippet({"source": "VirusTotal", "found": False}),
+            "VT Score: not found",
+        )
